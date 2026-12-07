@@ -1,4 +1,7 @@
 # 🖼️ Wallhaven Desktop Viewer
+
+
+На данный момент идёт активный процесс переписывания кода на Rust. Пакеты написанные на Python ещё остаются для скачивания. В дальнейшем будут заменены обновлёнными
 <div align="center">
 <img width="256" height="256" alt="cc wallhaven Viewer" src="https://github.com/user-attachments/assets/f0a354e0-a335-4ce4-95b1-7f5cf115c489" />
 </div>
