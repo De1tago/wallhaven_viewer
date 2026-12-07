@@ -1,0 +1,76 @@
+//! Original-style SVG button icons rendered to egui textures.
+//!
+//! Icons are vector art (no font glyphs, no missing-glyph "tofu" squares).
+//! Shapes match the original app's button icons; no logo/app-icon is copied.
+
+use eframe::egui;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    About,
+    Clear,
+    Download,
+    Menu,
+    Refresh,
+    Search,
+    Settings,
+}
+
+impl Icon {
+    pub fn id(self) -> &'static str {
+        match self {
+            Icon::About => "about",
+            Icon::Clear => "clear",
+            Icon::Download => "download",
+            Icon::Menu => "menu",
+            Icon::Refresh => "refresh",
+            Icon::Search => "search",
+            Icon::Settings => "settings",
+        }
+    }
+
+    pub fn svg(self) -> &'static str {
+        match self {
+            Icon::About => include_str!("../assets/icons/about.svg"),
+            Icon::Clear => include_str!("../assets/icons/clear.svg"),
+            Icon::Download => include_str!("../assets/icons/download.svg"),
+            Icon::Menu => include_str!("../assets/icons/menu.svg"),
+            Icon::Refresh => include_str!("../assets/icons/refresh.svg"),
+            Icon::Search => include_str!("../assets/icons/search.svg"),
+            Icon::Settings => include_str!("../assets/icons/settings.svg"),
+        }
+    }
+}
+
+/// Render an icon to a cached texture (transparent background, white shape tinted by caller).
+pub fn icon_texture(ctx: &egui::Context, icon: Icon, size: f32) -> egui::TextureHandle {
+    let px = size.ceil().max(1.0) as u32;
+    let key = format!("wallhaven_icon_{}_{px}", icon.id());
+
+    let image = render_svg(icon.svg(), px);
+    ctx.load_texture_cached(key.clone(), egui::Id::new(key), image, egui::TextureOptions::LINEAR)
+}
+
+/// Paint a centered icon inside `rect`, tinted `tint`.
+pub fn paint_icon(ui: &egui::Ui, rect: egui::Rect, icon: Icon, size: f32, tint: egui::Color32) {
+    let tex = icon_texture(ui.ctx(), icon, size);
+    let icon_rect = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(size));
+    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    ui.painter().image(tex.id(), icon_rect, uv, tint);
+}
+
+fn render_svg(svg: &str, px: u32) -> egui::ColorImage {
+    let mut pixmap = tiny_skia::Pixmap::new(px, px).expect("icon pixmap");
+    let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).expect("icon svg");
+
+    let tree_size = tree.size();
+    let tw = tree_size.width().max(1.0);
+    let th = tree_size.height().max(1.0);
+    let scale = (px as f32 / tw).min(px as f32 / th);
+    let transform = tiny_skia::Transform::from_scale(scale, scale);
+
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    let data = pixmap.data().to_vec(); // premultiplied RGBA
+    egui::ColorImage::from_rgba_premultiplied([px as usize, px as usize], &data)
+}

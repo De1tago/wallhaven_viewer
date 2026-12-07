@@ -1,0 +1,983 @@
+//! Application state + UI (original `ui_qt/backend.py` Backend + `Main.qml`
+//! + `FullImageView.qml` + `SettingsDialog.qml` + `AboutDialog.qml`).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{Color32, CornerRadius, TextureHandle, Vec2};
+use eframe::egui;
+
+use crate::api::{self, SearchQuery, DOWNLOAD_TIMEOUT_SECS, INFO_LOAD_TIMEOUT_SECS, RATIO_OPTIONS, RESOLUTION_OPTIONS, SEARCH_TIMEOUT_SECS, SORT_OPTIONS};
+use crate::cache::{self, CACHE_MAX_AGE_DAYS, CACHE_MAX_TOTAL_MB};
+use crate::events::Event;
+use crate::icons::Icon;
+use crate::images;
+use crate::layout::*;
+use crate::models::WallpaperItem;
+use crate::settings::{self, Settings};
+use crate::theme::{apply_theme, darken, theme_for, Theme, FULL_VIEW_DARK};
+use crate::wallpaper;
+use crate::widgets::*;
+
+// ---------------------------------------------------------------------------
+// Full image view
+// ---------------------------------------------------------------------------
+
+struct FullView {
+    wallpaper_id: String,
+    full_url: String,
+    local_path: String,
+    tags: Vec<String>,
+    tags_loaded: bool,
+    status: String,
+}
+
+// ---------------------------------------------------------------------------
+// App
+// ---------------------------------------------------------------------------
+
+pub struct WallhavenApp {
+    settings: Settings,
+    query: String,
+    page: i64,
+    has_more: bool,
+    loading: bool,
+    downloaded_mode: bool,
+    items: Vec<WallpaperItem>,
+    downloaded_files: BTreeMap<String, String>,
+
+
+
+    tx: Sender<Event>,
+    rx: Receiver<Event>,
+    ctx: Option<egui::Context>,
+    search_token: u64,
+
+    textures: HashMap<String, TextureHandle>,
+    pending_images: HashSet<String>,
+    failed_images: HashSet<String>,
+
+    info: Option<(String, Instant)>,
+    full_view: Option<FullView>,
+
+    settings_open: bool,
+    settings_buf_api_key: String,
+    settings_buf_download_path: String,
+    settings_buf_columns: i64,
+    about_open: bool,
+
+    screenshot_path: Option<PathBuf>,
+    screenshot_requested: bool,
+    frames: u32,
+    pending_initial_search: bool,
+}
+
+impl WallhavenApp {
+    pub fn new(screenshot_path: Option<PathBuf>) -> Self {
+        let settings = settings::load_settings();
+        let query = settings.last_query.clone();
+        let (tx, rx) = channel();
+
+        // background cache cleanup (backend._cleanup_cache_async -> clean_cache(7,300))
+        std::thread::spawn(|| cache::clean_cache(CACHE_MAX_AGE_DAYS, Some(CACHE_MAX_TOTAL_MB)));
+
+        let mut app = WallhavenApp {
+            settings,
+            query,
+            page: 1,
+            has_more: true,
+            loading: false,
+            downloaded_mode: false,
+            items: Vec::new(),
+            downloaded_files: BTreeMap::new(),
+
+            tx,
+            rx,
+            ctx: None,
+            search_token: 0,
+            textures: HashMap::new(),
+            pending_images: HashSet::new(),
+            failed_images: HashSet::new(),
+            info: None,
+            full_view: None,
+            settings_open: false,
+            settings_buf_api_key: String::new(),
+            settings_buf_download_path: String::new(),
+            settings_buf_columns: DEFAULT_COLUMNS as i64,
+            about_open: false,
+            screenshot_path,
+            screenshot_requested: false,
+            frames: 0,
+            pending_initial_search: true,
+        };
+        app.scan_downloaded();
+        app
+    }
+
+    fn persist(&self) {
+        settings::save_settings(&self.settings);
+    }
+
+    fn show_info(&mut self, msg: impl Into<String>) {
+        self.info = Some((msg.into(), Instant::now()));
+    }
+
+    fn effective_search(&self, query: String, page: i64) -> SearchQuery {
+        SearchQuery {
+            query,
+            page,
+            api_key: self.settings.api_key.clone(),
+            cat_general: self.settings.cat_general,
+            cat_anime: self.settings.cat_anime,
+            cat_people: self.settings.cat_people,
+            purity_sfw: self.settings.purity_sfw,
+            purity_sketchy: self.settings.purity_sketchy,
+            purity_nsfw: self.settings.purity_nsfw,
+            sort_index: self.settings.sort_index,
+            resolution_index: self.settings.resolution_index,
+            ratio_index: self.settings.ratio_index,
+        }
+    }
+
+    // scan_downloaded(): non-recursive *.jpg/*.jpeg/*.png, sorted by id.
+    fn scan_downloaded(&mut self) {
+        self.downloaded_files.clear();
+        let raw = settings::normalize_path(&self.settings.download_path);
+        let download_path = if raw.is_empty() { cache::default_download_dir() } else { PathBuf::from(raw) };
+        if download_path.is_dir() {
+            let read_dir = match std::fs::read_dir(&download_path) {
+                Ok(r) => r,
+                Err(_) => return,
+            };
+            let mut entries: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
+            // backend.scan_downloaded globs extension groups in order *.jpg, *.jpeg,
+            // *.png; a later group overwrites the same wallpaper id, so mirror that
+            // precedence (png > jpeg > jpg) before the id insert.
+            entries.sort_by_key(|p| {
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                let group = match ext.as_str() {
+                    "jpg" => 0u8,
+                    "jpeg" => 1,
+                    "png" => 2,
+                    _ => 3,
+                };
+                (group, p.clone())
+            });
+            for path in entries {
+                if !path.is_file() {
+                    continue;
+                }
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                if !cache::is_image_ext(&ext) {
+                    continue;
+                }
+                let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let w_id = cache::extract_wallpaper_id(fname);
+                if !w_id.is_empty() {
+                    self.downloaded_files.insert(w_id, path.to_string_lossy().to_string());
+                }
+            }
+        }
+        // refresh local_path on current items
+        for item in self.items.iter_mut() {
+            item.local_path = self.downloaded_files.get(&item.wallpaper_id).cloned();
+        }
+    }
+
+    fn download_dir(&self) -> PathBuf {
+        let raw = settings::normalize_path(&self.settings.download_path);
+        if raw.is_empty() { cache::default_download_dir() } else { PathBuf::from(raw) }
+    }
+
+    // search(query)
+    fn search(&mut self, query: String) {
+        let query = query.trim().to_string();
+        self.query = query.clone();
+        self.settings.last_query = query.clone();
+        self.persist();
+        self.page = 1;
+        self.has_more = true;
+        self.loading = true;
+        self.search_token += 1;
+        let token = self.search_token;
+
+        if self.downloaded_mode {
+            self.load_downloaded_items();
+        } else {
+            let q = self.effective_search(query, 1);
+            let tx = self.tx.clone();
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let res = api::search_wallpapers(&q, SEARCH_TIMEOUT_SECS);
+                let ev = match res {
+                    Some((items, meta)) => {
+                        let last_page = meta.last_page; // original (meta or {}).get('last_page',1); no extra clamp
+                        let has_more = !items.is_empty() && 1 < last_page;
+                        Event::SearchDone { reset: true, items, has_more, token, notify_empty: true }
+                    }
+                    None => Event::SearchError { reset: true, token },
+                };
+                let _ = tx.send(ev);
+                if let Some(c) = ctx { c.request_repaint(); }
+            });
+        }
+    }
+
+    // loadMore()
+    fn load_more(&mut self) {
+        if self.loading || !self.has_more || self.downloaded_mode {
+            return;
+        }
+        self.page += 1;
+        self.loading = true;
+        let token = self.search_token;
+        let q = self.effective_search(self.query.clone(), self.page);
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let page = q.page;
+            let res = api::search_wallpapers(&q, SEARCH_TIMEOUT_SECS);
+            let ev = match res {
+                Some((items, meta)) => {
+                    let last_page = meta.last_page; // original (meta or {}).get('last_page',1); no extra clamp
+                    let has_more = !items.is_empty() && page < last_page;
+                    Event::SearchDone { reset: false, items, has_more, token, notify_empty: false }
+                }
+                None => Event::SearchError { reset: false, token },
+            };
+            let _ = tx.send(ev);
+            if let Some(c) = ctx { c.request_repaint(); }
+        });
+    }
+
+    // Toggle the "Только скачанные обои" section.
+    // Original QML: `backend.downloadedMode = checked; root.doSearch()`.
+    // Original backend scans only at init and after saveTo; doSearch() loads the
+    // already-indexed list in downloaded mode (no rescan).
+    fn toggle_downloaded(&mut self) {
+        self.downloaded_mode = !self.downloaded_mode;
+        self.persist();
+        let q = self.query.clone();
+        self.search(q);
+    }
+
+    // _load_downloaded_items(): wallpaper_id + thumb=local + full + local_path; sorted by id; has_more=false.
+    fn load_downloaded_items(&mut self) {
+        let mut items = Vec::new();
+        for (w_id, local_path) in self.downloaded_files.iter() {
+            items.push(WallpaperItem {
+                wallpaper_id: w_id.clone(),
+                thumb_url: crate::models::local_uri(local_path),
+                full_url: api::build_wallpaper_url(w_id, api::WALLPAPER_URL_DEFAULT_EXTENSION),
+                path: String::new(),
+                extension: String::new(),
+                resolution: String::new(),
+                width: 0,
+                height: 0,
+                colors: Vec::new(),
+                tags: Vec::new(),
+                local_path: Some(local_path.clone()),
+            });
+        }
+        let token = self.search_token;
+        let _ = self.tx.send(Event::SearchDone { reset: true, items, has_more: false, token, notify_empty: false });
+    }
+
+    fn on_search_done(&mut self, reset: bool, mut items: Vec<WallpaperItem>, has_more: bool, token: u64, notify_empty: bool) {
+        if token != self.search_token {
+            return;
+        }
+        for item in items.iter_mut() {
+            item.local_path = self.downloaded_files.get(&item.wallpaper_id).cloned();
+        }
+        if reset {
+            // Original shows "Ничего не найдено" only inside `_search_worker` (network
+            // reset), never for `_load_downloaded_items`.
+            if items.is_empty() && notify_empty {
+                self.show_info("Ничего не найдено");
+            }
+            self.items = items;
+        } else {
+            self.items.extend(items);
+        }
+        self.has_more = has_more;
+        self.loading = false;
+    }
+
+    // saveTo(url, wallpaper_id, destination="")
+    fn save_to(&mut self, url: String, wallpaper_id: String, destination: String) {
+        let download_path = self.download_dir();
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                let local_path: PathBuf;
+                if !destination.trim().is_empty() {
+                    local_path = PathBuf::from(settings::normalize_path(&destination));
+                } else {
+                    let basename = {
+                        let raw = url.rsplit('/').next().unwrap_or("");
+                        if raw.is_empty() || !raw.contains('.') {
+                            // {id}.{ext}; ext=lower(url suffix) or 'jpg'; only jpg|jpeg|png allowed
+                            let mut ext = if url.contains('.') {
+                                url.rsplit('.').next().unwrap_or("jpg").to_ascii_lowercase()
+                            } else {
+                                "jpg".to_string()
+                            };
+                            if !cache::is_image_ext(&ext) {
+                                ext = "jpg".to_string();
+                            }
+                            format!("{wallpaper_id}.{ext}")
+                        } else {
+                            raw.to_string()
+                        }
+                    };
+                    let dl = download_path;
+                    std::fs::create_dir_all(&dl).map_err(|e| e.to_string())?;
+                    local_path = dl.join(basename);
+                }
+                wallpaper::download_to(&url, &local_path, DOWNLOAD_TIMEOUT_SECS)?;
+                wallpaper::write_sidecar(&local_path, &wallpaper_id);
+                Ok(local_path.to_string_lossy().to_string())
+            })();
+
+            let ev = match result {
+                Ok(path) => Event::Saved { path, error: String::new() },
+                Err(e) => Event::Saved { path: String::new(), error: e },
+            };
+            let _ = tx.send(ev);
+            if let Some(c) = ctx { c.request_repaint(); }
+        });
+    }
+
+    // setWallpaper(local_path)
+    fn set_wallpaper(&mut self, local_path: String) {
+        if local_path.is_empty() || !Path::new(&local_path).exists() {
+            // backend emits `wallpaperSet`; FullImageView shows it in the status label.
+            if let Some(fv) = self.full_view.as_mut() {
+                fv.status = "Нет локального файла — сначала сохраните обои".to_string();
+            }
+            return;
+        }
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            // original `setWallpaper` worker: success `Установлено успешно`; false
+            // `Не удалось установить обои: нет портала или поддерживаемого окружения`;
+            // exception `Ошибка установки обоев: {e}`. `Нет локального файла - сначала сохраните обои` above.
+            let msg = match std::panic::catch_unwind(|| wallpaper::set_desktop_wallpaper(&local_path)) {
+                Ok(true) => "Установлено успешно".to_string(),
+                Ok(false) => "Не удалось установить обои: нет портала или поддерживаемого окружения".to_string(),
+                Err(payload) => {
+                    let e = payload
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_default();
+                    format!("Ошибка установки обоев: {e}")
+                }
+            };
+            let _ = tx.send(Event::WallpaperSet(msg));
+            if let Some(c) = ctx { c.request_repaint(); }
+        });
+    }
+
+    // loadTags(wallpaper_id)
+    fn load_tags(&mut self, wallpaper_id: String) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let names = api::get_wallpaper_tags(&wallpaper_id, INFO_LOAD_TIMEOUT_SECS);
+            let _ = tx.send(Event::TagsLoaded { wallpaper_id, names });
+            if let Some(c) = ctx { c.request_repaint(); }
+        });
+    }
+
+    // searchByTag(tag)
+    fn search_by_tag(&mut self, tag: String) {
+        let tag = tag.trim().to_string();
+        if tag.is_empty() {
+            return;
+        }
+        self.query = tag.clone();
+        self.full_view = None; // closeFull()
+        self.search(tag); // doSearch()
+    }
+
+    // purity setter guards (backend puritySketchy/purityNsfw). The QML
+    // `onToggled` always calls doSearch afterwards, even when the guard rejects.
+    fn set_purity_sketchy(&mut self, value: bool) {
+        if value && self.settings.api_key.is_empty() {
+            self.show_info("Для Sketchy-контента нужен API-ключ (Настройки)");
+            return;
+        }
+        self.settings.purity_sketchy = value;
+        self.persist();
+    }
+
+    fn set_purity_nsfw(&mut self, value: bool) {
+        if value && self.settings.api_key.is_empty() {
+            self.show_info("Для NSFW-контента нужен API-ключ (Настройки)");
+            return;
+        }
+        self.settings.purity_nsfw = value;
+        self.persist();
+    }
+
+    fn request_image(&mut self, key: String, source: String, ctx: &egui::Context) {
+        if self.textures.contains_key(&key) || self.pending_images.contains(&key) || self.failed_images.contains(&key) {
+            return;
+        }
+        self.pending_images.insert(key.clone());
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let ev = match images::load_image_source(&source) {
+                Some(image) => Event::ImageLoaded { key, image },
+                None => Event::ImageFailed { key },
+            };
+            let _ = tx.send(ev);
+            ctx2.request_repaint();
+        });
+    }
+
+    fn drain_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                Event::SearchDone { reset, items, has_more, token, notify_empty } => self.on_search_done(reset, items, has_more, token, notify_empty),
+                Event::SearchError { reset, token } => {
+                    if token != self.search_token {
+                        continue;
+                    }
+                    if reset {
+                        self.items.clear();
+                        self.show_info("Ошибка загрузки: проверьте подключение к интернету");
+                    }
+                    self.has_more = false;
+                    self.loading = false;
+                }
+                Event::ImageLoaded { key, image } => {
+                    self.pending_images.remove(&key);
+                    let tex = ctx.load_texture(key.clone(), image, egui::TextureOptions::LINEAR);
+                    self.textures.insert(key, tex);
+                }
+                Event::ImageFailed { key } => {
+                    self.pending_images.remove(&key);
+                    self.failed_images.insert(key);
+                }
+                Event::TagsLoaded { wallpaper_id, names } => {
+                    if let Some(fv) = self.full_view.as_mut() {
+                        if fv.wallpaper_id == wallpaper_id {
+                            fv.tags = names;
+                            fv.tags_loaded = true;
+                        }
+                    }
+                }
+                Event::Saved { path, error } => {
+                    if !path.is_empty() {
+                        self.scan_downloaded(); // original scan_downloaded after saved
+                        if let Some(fv) = self.full_view.as_mut() {
+                            fv.local_path = path.clone();
+                            fv.status = format!("Скачано: {path}");
+                        }
+                    } else if let Some(fv) = self.full_view.as_mut() {
+                        fv.status = format!("Ошибка сохранения: {error}");
+                    }
+                }
+                Event::WallpaperSet(msg) => {
+                    // FullImageView.statusLabel only; Main.qml has no wallpaperSet handler.
+                    if let Some(fv) = self.full_view.as_mut() {
+                        fv.status = msg;
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_settings(&mut self) {
+        self.settings_buf_api_key = self.settings.api_key.clone();
+        self.settings_buf_download_path = self.settings.download_path.clone();
+        self.settings_buf_columns = self.settings.columns_num() as i64;
+        self.settings_open = true;
+    }
+
+    fn open_full(&mut self, id: String, full_url: String, local_path: String) {
+        let status = if local_path.is_empty() { String::new() } else { format!("Скачано: {local_path}") };
+        self.full_view = Some(FullView {
+            wallpaper_id: id.clone(),
+            full_url,
+            local_path,
+            tags: Vec::new(),
+            tags_loaded: false,
+            status,
+        });
+        self.load_tags(id); // loadTags
+    }
+}
+
+// ---------------------------------------------------------------------------
+// eframe App
+// ---------------------------------------------------------------------------
+
+impl eframe::App for WallhavenApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.ctx.is_none() {
+            self.ctx = Some(ctx.clone());
+        }
+        let theme = theme_for(&ctx);
+        apply_theme(&ctx, &theme);
+
+        self.drain_events(&ctx);
+
+        // initial search once window is ready (QML QTimer.singleShot(0, backend.search(...)))
+        if self.pending_initial_search {
+            self.pending_initial_search = false;
+            let q = self.query.clone();
+            self.search(q);
+        }
+
+        // always keep drawing (screenshot mode needs frames while not focused)
+        ctx.request_repaint();
+
+        // ---- header rows ----
+        egui::Panel::top("header").frame(egui::Frame::NONE.fill(theme.window).inner_margin(egui::Margin::symmetric(16, 10))).show(ui, |ui| {
+            // Row 1: nav left, search right, menu
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0; // RowLayout spacing: 12
+                // refresh
+                if icon_button(ui, Icon::Refresh, "Обновить", false, theme).clicked() {
+                    let q = self.query.clone();
+                    self.search(q);
+                }
+                // downloaded-only toggle
+                if icon_button(ui, Icon::Download, "Только скачанные обои", self.downloaded_mode, theme).clicked() {
+                    self.toggle_downloaded();
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // menu button
+                    let menu = icon_button(ui, Icon::Menu, "Меню", false, theme);
+                    egui::Popup::menu(&menu).show(|ui| {
+                        ui.set_min_width(190.0);
+                        // original burger menu: icon + label for both rows
+                        if menu_item(ui, Icon::Settings, "Настройки", theme).clicked() {
+                            self.open_settings();
+                            ui.close();
+                        }
+                        if menu_item(ui, Icon::About, "О программе", theme).clicked() {
+                            self.about_open = true;
+                            ui.close();
+                        }
+                    });
+
+                    // search field + integrated buttons, pinned right
+                    let mut trigger_search = false;
+                    egui::Frame::NONE
+                        .fill(theme.base)
+                        .stroke(egui::Stroke::new(1.0, theme.border_soft))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(6, 0))
+                        .show(ui, |ui| {
+                            ui.set_width(380.0_f32.min(460.0));
+                            ui.horizontal(|ui| {
+                                if inline_icon_button(ui, Icon::Search, "Найти", theme).clicked() {
+                                    trigger_search = true;
+                                }
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.query)
+                                        .hint_text("Поиск обоев (например, cyberpunk)…")
+                                        .desired_width(f32::INFINITY)
+                                        .frame(egui::Frame::NONE),
+                                );
+                                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    trigger_search = true;
+                                }
+                                if !self.query.is_empty() && inline_icon_button(ui, Icon::Clear, "Очистить", theme).clicked() {
+                                    self.query.clear();
+                                }
+                            });
+                        });
+                    if trigger_search {
+                        let q = self.query.clone();
+                        self.search(q);
+                    }
+                });
+            });
+
+            ui.add_space(20.0); // two ToolBars: 10 + 10 bottom/top padding, no separator
+
+            // Row 2: segmented groups left, combos right — all at the same level.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0; // RowLayout spacing: 16
+                // categories
+                segmented(ui, theme, |ui| {
+                    if chip(ui, "General", self.settings.cat_general, true, theme).clicked() {
+                        self.settings.cat_general = !self.settings.cat_general;
+                        self.persist();
+                        let q = self.query.clone(); self.search(q);
+                    }
+                    if chip(ui, "Anime", self.settings.cat_anime, true, theme).clicked() {
+                        self.settings.cat_anime = !self.settings.cat_anime;
+                        self.persist();
+                        let q = self.query.clone(); self.search(q);
+                    }
+                    if chip(ui, "People", self.settings.cat_people, false, theme).clicked() {
+                        self.settings.cat_people = !self.settings.cat_people;
+                        self.persist();
+                        let q = self.query.clone(); self.search(q);
+                    }
+                });
+                // purity — SFW / Sketchy / NSFW at the same level as the other filters
+                segmented(ui, theme, |ui| {
+                    if chip(ui, "SFW", self.settings.purity_sfw, true, theme).clicked() {
+                        self.settings.purity_sfw = !self.settings.purity_sfw;
+                        self.persist();
+                        let q = self.query.clone(); self.search(q);
+                    }
+                    if chip(ui, "Sketchy", self.settings.purity_sketchy, true, theme).clicked() {
+                        let v = !self.settings.purity_sketchy;
+                        self.set_purity_sketchy(v);
+                        // QML onToggled always runs doSearch, even when the guard rejects.
+                        let q = self.query.clone(); self.search(q);
+                    }
+                    if chip(ui, "NSFW", self.settings.purity_nsfw, false, theme).clicked() {
+                        let v = !self.settings.purity_nsfw;
+                        self.set_purity_nsfw(v);
+                        let q = self.query.clone(); self.search(q);
+                    }
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // ratio
+                    combo(ui, "ratio", 120.0, RATIO_OPTIONS.iter().map(|(l, _)| *l).collect(), self.settings.ratio_index, |idx| {
+                        self.settings.ratio_index = idx; self.persist(); let q = self.query.clone(); self.search(q);
+                    });
+                    // resolution
+                    combo(ui, "res", 130.0, RESOLUTION_OPTIONS.iter().map(|(l, _)| *l).collect(), self.settings.resolution_index, |idx| {
+                        self.settings.resolution_index = idx; self.persist(); let q = self.query.clone(); self.search(q);
+                    });
+                    // sort
+                    combo(ui, "sort", 130.0, SORT_OPTIONS.to_vec(), self.settings.sort_index, |idx| {
+                        self.settings.sort_index = idx; self.persist(); let q = self.query.clone(); self.search(q);
+                    });
+                });
+            });
+        });
+
+        // ---- grid ----
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(theme.content)).show(ui, |ui| {
+            let columns = self.settings.columns_num().max(MIN_COLUMNS);
+            let avail_w = ui.available_width();
+            let cell_w = (avail_w / columns as f32).floor().max(1.0); // cellWidth=floor(width/max(2,columns))
+            let cell_h = (cell_w * CARD_ASPECT).floor().max(1.0); // cellHeight=floor(cellWidth*0.7)
+
+            let scroll = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                if self.items.is_empty() {
+                    if self.loading {
+                        ui.centered_and_justified(|ui| { ui.add(egui::Spinner::new()); });
+                    } else {
+                        ui.centered_and_justified(|ui| { ui.label(egui::RichText::new("Нет результатов").color(theme.placeholder)); });
+                    }
+                } else {
+                    let total = self.items.len();
+                    let mut idx = 0;
+                    while idx < total {
+                        let row_end = (idx + columns).min(total);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::splat(0.0);
+                            for i in idx..row_end {
+                                let (id, source, local, downloaded) = {
+                                    let it = &self.items[i];
+                                    (it.wallpaper_id.clone(), it.image_source(), it.local_path.clone().unwrap_or_default(), it.is_downloaded())
+                                };
+                                let key = source.clone();
+                                if !key.is_empty() {
+                                    self.request_image(key.clone(), key.clone(), &ctx);
+                                }
+                                let tex = self.textures.get(&key).cloned();
+                                let state = if tex.is_some() {
+                                    CardState::Ready
+                                } else if self.failed_images.contains(&key) {
+                                    CardState::Error
+                                } else {
+                                    CardState::Loading
+                                };
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(cell_w, cell_h), egui::Sense::click());
+                                draw_card(ui, rect, &id, tex.as_ref(), state, downloaded, resp.hovered(), theme);
+                                if resp.clicked() {
+                                    let full = self.items[i].full_url.clone();
+                                    let local = local.clone();
+                                    self.open_full(id, full, local);
+                                }
+                            }
+                        });
+                        idx = row_end;
+                    }
+                    if self.loading {
+                        ui.add(egui::Spinner::new());
+                    }
+                }
+            });
+
+            // infinite scroll + maybeLoadMore (page<last_page handled server-side; has_more flag)
+            let at_end = scroll.content_size.y <= scroll.inner_rect.height() + 4.0
+                || scroll.inner_rect.height() + scroll.state.offset().y >= scroll.content_size.y - 8.0;
+            if self.has_more && !self.loading && !self.items.is_empty() && at_end {
+                self.load_more();
+            }
+        });
+
+        // ---- info bar (5s) ----
+        if let Some((msg, when)) = self.info.clone() {
+            if when.elapsed() > Duration::from_secs_f32(INFO_MESSAGE_SECS) {
+                self.info = None;
+            } else {
+                egui::Area::new(egui::Id::new("infobar"))
+                    .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -16.0))
+                    .order(egui::Order::Foreground)
+                    .show(&ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(theme.window)
+                            .stroke(egui::Stroke::new(1.0, theme.border_soft))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(egui::Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.set_max_width(600.0_f32.min(ui.available_width() - 40.0));
+                                ui.label(egui::RichText::new(msg).color(theme.text));
+                            });
+                    });
+            }
+        }
+
+        // ---- full image view ----
+        self.draw_full_view(&ctx, theme);
+
+        // ---- settings dialog ----
+        self.draw_settings(&ctx, theme);
+
+        // ---- about dialog ----
+        self.draw_about(&ctx, theme);
+
+        // ---- screenshot (Craft Anything requirement; not in original) ----
+        self.frames += 1;
+        if self.screenshot_path.is_some() && !self.screenshot_requested && self.frames >= SCREENSHOT_FRAMES {
+            self.screenshot_requested = true;
+            let out = self.screenshot_path.clone().unwrap();
+            ctx.request_screenshot(move |image| {
+                images::save_screenshot_png(&image, &out);
+                std::process::exit(0);
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dialogs
+// ---------------------------------------------------------------------------
+
+impl WallhavenApp {
+    fn draw_full_view(&mut self, ctx: &egui::Context, theme: Theme) {
+        if self.full_view.is_none() {
+            return;
+        }
+        let mut open = true;
+        let mut close_clicked = false;
+        let (id, full_url, local_path, tags, status, has_local) = {
+            let fv = self.full_view.as_ref().unwrap();
+            (
+                fv.wallpaper_id.clone(),
+                fv.full_url.clone(),
+                fv.local_path.clone(),
+                fv.tags.clone(),
+                fv.status.clone(),
+                !fv.local_path.is_empty(),
+            )
+        };
+        let title = format!("Wallhaven — ID: {id}"); // FullImageView title
+
+        egui::Window::new(title)
+            .open(&mut open)
+            .default_size(Vec2::new(1000.0, 700.0)) // 1000x700
+            .min_size(Vec2::new(400.0, 300.0)) // min 400x300
+            .collapsible(false)
+            .show(ctx, |ui| {
+                // image area (fullUrl, PreserveAspectFit, dark #111)
+                let img_key = full_url.clone();
+                self.request_image(img_key.clone(), full_url.clone(), ctx);
+                let avail = ui.available_size();
+                let img_h = (avail.y - 140.0).max(100.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(avail.x, img_h), egui::Sense::hover());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, CornerRadius::same(12), FULL_VIEW_DARK);
+                if let Some(tex) = self.textures.get(&img_key) {
+                    let tex_size = tex.size_vec2();
+                    let scale = (rect.width() / tex_size.x).min(rect.height() / tex_size.y);
+                    let size = tex_size * scale;
+                    let center = rect.center();
+                    let img_rect = egui::Rect::from_center_size(center, size);
+                    painter.image(tex.id(), img_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                } else if self.failed_images.contains(&img_key) {
+                    painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Не удалось загрузить изображение", egui::FontId::proportional(14.0), theme.text);
+                } else {
+                    painter.text(rect.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(18.0), theme.text);
+                }
+
+                // status
+                if !status.is_empty() {
+                    ui.label(egui::RichText::new(status).color(theme.text));
+                } else if has_local {
+                    ui.label(egui::RichText::new(format!("Скачано: {local_path}")).color(theme.text));
+                }
+
+                // tags (clickable -> search by tag)
+                let mut clicked_tag: Option<String> = None;
+                if !tags.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for t in &tags {
+                            if ui.add(egui::Button::new(egui::RichText::new(t).color(theme.accent)).corner_radius(CornerRadius::same(15))).clicked() {
+                                clicked_tag = Some(t.clone());
+                            }
+                        }
+                    });
+                }
+                if let Some(t) = clicked_tag {
+                    self.search_by_tag(t);
+                }
+
+                // actions
+                ui.horizontal(|ui| {
+                    // FullImageView: enabled: img.status === Image.Ready (full image loaded).
+                    let save_enabled = self.textures.contains_key(&img_key);
+                    if accent_button(ui, "Сохранить", save_enabled, theme).clicked() {
+                        self.save_to(full_url.clone(), id.clone(), String::new());
+                    }
+                    if accent_button(ui, "Установить обои", has_local, theme).clicked() {
+                        self.set_wallpaper(local_path.clone());
+                    }
+                    if ui.button("Открыть на сайте").clicked() {
+                        wallpaper::open_in_browser(&id);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Закрыть").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        if !open || close_clicked {
+            self.full_view = None;
+        }
+    }
+
+    fn draw_settings(&mut self, ctx: &egui::Context, theme: Theme) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = self.settings_open;
+        let mut do_close = false;
+        let mut do_save = false;
+        // Fully copies original SettingsDialog.qml: title Настройки, 480x360,
+        // margins 20, spacing 14, same labels/placeholders/buttons/sizes.
+        egui::Window::new("Настройки")
+            .open(&mut open)
+            .default_size(Vec2::new(480.0, 360.0)) // 480x360
+            .collapsible(false)
+            .frame(egui::Frame::window(&ctx.style_of(ctx.theme())).inner_margin(egui::Margin::same(20))) // ColumnLayout margins=20
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 14.0); // ColumnLayout spacing=14, RowLayout spacing=8
+
+                ui.label(egui::RichText::new("API Ключ (для NSFW/Sketchy):").color(theme.text)); // API Ключ (для NSFW/Sketchy):
+                ui.add(egui::TextEdit::singleline(&mut self.settings_buf_api_key).hint_text("Вставьте ключ из wallhaven.cc").desired_width(f32::INFINITY).margin(egui::Margin::symmetric(12, 9))); // padding 12/9
+
+                ui.label(egui::RichText::new("Папка для сохранения:").color(theme.text));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.settings_buf_download_path).hint_text("Не выбрана (по умолчанию: Загрузки/Wallhaven)").desired_width(f32::INFINITY).margin(egui::Margin::symmetric(12, 9)));
+                    if ui.add(egui::Button::new("Обзор…").min_size(Vec2::new(96.0, 36.0))).clicked() { // implicitWidth=96 height=36
+                        let start = if self.settings_buf_download_path.is_empty() { settings::home_dir() } else { PathBuf::from(&self.settings_buf_download_path) };
+                        if let Some(folder) = rfd::FileDialog::new().set_directory(start).set_title("Выберите папку для сохранения").pick_folder() {
+                            self.settings_buf_download_path = folder.to_string_lossy().to_string();
+                        }
+                    }
+                    if ui.add(egui::Button::new("Очистить").min_size(Vec2::new(96.0, 36.0))).clicked() { // implicitWidth=96 height=36
+                        self.settings_buf_download_path.clear();
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Колонок в сетке:").color(theme.text));
+                    ui.add(egui::DragValue::new(&mut self.settings_buf_columns).range(MIN_SETTING_COLUMNS..=MAX_SETTING_COLUMNS)); // SpinBox 2..10
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // AppButton cancel 100x36 + accent save 100x36, bottom-right
+                    if ui.add(
+                        egui::Button::new(egui::RichText::new("Сохранить").color(theme.highlighted_text))
+                            .fill(theme.accent)
+                            .stroke(egui::Stroke::new(1.0, darken(theme.accent, 1.2)))
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(Vec2::new(100.0, 36.0)),
+                    ).clicked() {
+                        do_save = true;
+                    }
+                    if ui.add(egui::Button::new("Отмена").min_size(Vec2::new(100.0, 36.0))).clicked() {
+                        do_close = true;
+                    }
+                });
+            });
+
+        if do_save {
+            // apiKey setter strips whitespace
+            self.settings.api_key = self.settings_buf_api_key.trim().to_string();
+            let new_path = settings::normalize_path(&self.settings_buf_download_path);
+            self.settings.download_path = new_path;
+            self.settings.columns = self.settings_buf_columns.clamp(MIN_SETTING_COLUMNS, MAX_SETTING_COLUMNS).to_string();
+            self.persist();
+            self.scan_downloaded();
+            // Original `backend.downloadPath = ...` always emits downloadPathChanged,
+            // so `onDownloadPathChanged` re-searches on every Save (unless downloaded mode).
+            if !self.downloaded_mode {
+                let q = self.query.clone();
+                self.search(q);
+            }
+            self.settings_open = false;
+        } else if do_close || !open {
+            self.settings_open = false;
+        }
+    }
+
+    fn draw_about(&mut self, ctx: &egui::Context, theme: Theme) {
+        if !self.about_open {
+            return;
+        }
+        let mut open = self.about_open;
+        egui::Window::new("О программе")
+            .open(&mut open)
+            .default_size(Vec2::new(420.0, 280.0)) // 420x280
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    // neutral placeholder instead of original logo
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(96.0), egui::Sense::hover());
+                    let p = ui.painter_at(rect);
+                    p.rect_filled(rect, CornerRadius::same(12), theme.accent);
+                    p.text(rect.center(), egui::Align2::CENTER_CENTER, "W", egui::FontId::proportional(48.0), theme.highlighted_text);
+                    ui.label(egui::RichText::new("Wallhaven Viewer").size(20.0).strong().color(theme.text));
+                });
+                ui.label(egui::RichText::new("Просмотр и скачивание обоев с wallhaven.cc").color(theme.placeholder));
+                ui.label(egui::RichText::new("Версия 5.0.0").color(theme.text)); // Версия 5.0.0
+                ui.label(egui::RichText::new("© 2026 Wallhaven Viewer").color(theme.placeholder));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Закрыть").clicked() {
+                        self.about_open = false;
+                    }
+                });
+            });
+        if !open {
+            self.about_open = false;
+        }
+    }
+}
