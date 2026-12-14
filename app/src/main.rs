@@ -1,4 +1,4 @@
-// Wallhaven Desktop Viewer — rewritten in Rust (eframe/egui).
+// Wallhaven Desktop Viewer - rewritten in Rust (eframe/egui).
 //
 // Clean-room rebuild of the original PySide6/QML app's Qt frontend.
 // Feature parity reconstructed from the original sources + bytecode
@@ -6,7 +6,7 @@
 //
 // Code is split into focused modules (see src/*.rs):
 //   api, models, settings, cache, wallpaper, images, theme, widgets,
-//   events, app, layout — not one literal file.
+//   events, app, layout - not one literal file.
 
 // Release GUI build: don't allocate a console window on Windows.
 // (Debug builds keep the console for logs.)
@@ -24,11 +24,25 @@ mod settings;
 mod theme;
 mod wallpaper;
 mod widgets;
+#[cfg(all(target_os = "linux", feature = "ui-gtk"))]
+mod ui_gtk;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use app::WallhavenApp;
 use layout::{DEFAULT_WINDOW_H, DEFAULT_WINDOW_W};
+
+fn load_app_icon() -> Option<Arc<eframe::egui::IconData>> {
+    let bytes: &[u8] = include_bytes!("../assets/app-icon.png");
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(Arc::new(eframe::egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    }))
+}
 
 #[derive(Default)]
 struct Args {
@@ -53,7 +67,7 @@ fn parse_args() -> Args {
             println!();
             println!("Options:");
             println!("  --ui gtk|qt        Принудительно выбрать интерфейс (gtk/qt).");
-            println!("  --screenshot PATH  Сохранить скриншот окна и выйти.");
+            println!("  --screenshot PATH  Сохранить снимок окна в файл.");
             std::process::exit(0);
         }
         // unknown args ignored (like original passes UI args through)
@@ -86,6 +100,9 @@ fn run_egui(screenshot: Option<PathBuf>) -> eframe::Result<()> {
         .with_title("Wallhaven Viewer")
         .with_inner_size([DEFAULT_WINDOW_W, DEFAULT_WINDOW_H])
         .with_app_id("cc.wallhaven.Viewer");
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
 
     if screenshot.is_some() {
         // open without taking focus; keep drawing while not focused
@@ -122,11 +139,8 @@ fn run_egui(screenshot: Option<PathBuf>) -> eframe::Result<()> {
 }
 
 #[cfg(all(target_os = "linux", feature = "ui-gtk"))]
-fn run_gtk(_screenshot: Option<PathBuf>) -> Result<(), String> {
-    // Native GTK4 frontend is intentionally feature-gated. The shared core logic
-    // (api/models/settings/cache/wallpaper) is reusable; a GTK UI can be added
-    // here without changing the original-style --ui selection model.
-    Err("GTK frontend not implemented yet (ui-gtk feature is reserved)".to_string())
+fn run_gtk(screenshot: Option<PathBuf>) -> Result<(), String> {
+    ui_gtk::run(screenshot)
 }
 
 #[cfg(not(all(target_os = "linux", feature = "ui-gtk")))]
@@ -136,10 +150,17 @@ fn run_gtk(_screenshot: Option<PathBuf>) -> Result<(), String> {
 
 fn main() -> eframe::Result<()> {
     let args = parse_args();
-    let forced = args.ui.clone();
-    let ui_type = choose_ui(forced.as_deref());
 
-    let order: Vec<&str> = if forced.is_some() {
+    // Keep deterministic screenshot behavior (egui renders to image in this process).
+    let forced = args.ui.clone();
+    let screenshot_mode = args.screenshot.is_some();
+    let ui_type = if screenshot_mode && forced.is_none() {
+        "qt"
+    } else {
+        choose_ui(forced.as_deref())
+    };
+
+    let order: Vec<&str> = if forced.is_some() || screenshot_mode {
         vec![ui_type]
     } else if ui_type == "gtk" {
         vec!["gtk", "qt"]

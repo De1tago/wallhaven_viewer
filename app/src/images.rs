@@ -7,14 +7,16 @@ use eframe::egui::ColorImage;
 use crate::api::{self, SEARCH_TIMEOUT_SECS};
 use crate::cache::{cache_dir, cache_path_for_url};
 
-pub fn load_image_source(source: &str) -> Option<ColorImage> {
-    let bytes = if source.starts_with("http://") || source.starts_with("https://") {
+/// Load raw image bytes for a URL or local/file:// path (with thumbnail disk cache).
+/// Used by both egui and GTK frontends.
+pub fn load_image_bytes(source: &str) -> Option<Vec<u8>> {
+    if source.starts_with("http://") || source.starts_with("https://") {
         // thumbnail disk cache (cache.py get_cache_path + Qt cache:true)
         let cached = cache_dir().and_then(|c| cache_path_for_url(source, &c));
         if let Some(p) = &cached {
             if p.exists() {
                 if let Ok(b) = std::fs::read(p) {
-                    return decode_image(&b);
+                    return Some(b);
                 }
             }
         }
@@ -22,14 +24,18 @@ pub fn load_image_source(source: &str) -> Option<ColorImage> {
         if let Some(p) = &cached {
             let _ = std::fs::write(p, &body);
         }
-        body
+        Some(body)
     } else {
         // local file (downloaded wallpaper / file:// URI; Path.as_uri from _load_downloaded_items)
         let stripped = source.strip_prefix("file://").unwrap_or(source);
         // normalize: strip leading slash before Windows drive (`/C:/x` -> `C:/x`); file:///C:/...
         let path = crate::settings::normalize_path(stripped);
-        std::fs::read(&path).ok()?
-    };
+        std::fs::read(&path).ok()
+    }
+}
+
+pub fn load_image_source(source: &str) -> Option<ColorImage> {
+    let bytes = load_image_bytes(source)?;
     decode_image(&bytes)
 }
 

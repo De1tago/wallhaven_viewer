@@ -138,9 +138,15 @@ fn set_desktop_wallpaper_impl(abs: &Path) -> bool {
 
 #[cfg(not(windows))]
 fn set_desktop_wallpaper_impl(abs: &Path) -> bool {
-    // Best-effort on non-Windows: try GNOME/KDE helpers if present; otherwise honest failure.
+    // Best-effort on non-Windows: try portal (Flatpak-friendly), then KDE/GNOME helpers.
     let path = abs.to_string_lossy().to_string();
     let uri = format!("file://{path}");
+
+    // Flatpak sandbox: use org.freedesktop.portal.Wallpaper when available.
+    if portal_set_wallpaper(&uri) {
+        return true;
+    }
+
     // KDE
     if std::process::Command::new("plasma-apply-wallpaperimage").arg(&path).status().map(|s| s.success()).unwrap_or(false) {
         return true;
@@ -149,6 +155,30 @@ fn set_desktop_wallpaper_impl(abs: &Path) -> bool {
     let ok1 = std::process::Command::new("gsettings").args(["set", "org.gnome.desktop.background", "picture-uri", &uri]).status().map(|s| s.success()).unwrap_or(false);
     let _ = std::process::Command::new("gsettings").args(["set", "org.gnome.desktop.background", "picture-uri-dark", &uri]).status();
     ok1
+}
+
+#[cfg(not(windows))]
+/// Call org.freedesktop.portal.Wallpaper via `gdbus` (available in the
+/// Freedesktop/GNOME Flatpak runtime). Returns false when the portal is absent
+/// or refuses the request; caller falls back to desktop helpers.
+fn portal_set_wallpaper(uri: &str) -> bool {
+    // Signature: SetWallpaperURI(s parent_window, s uri, a{sv} options)
+    let out = std::process::Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest", "org.freedesktop.portal.Desktop",
+            "--object-path", "/org/freedesktop/portal/desktop",
+            "--method", "org.freedesktop.portal.Wallpaper.SetWallpaperURI",
+            "",
+            uri,
+            "{}",
+        ])
+        .output();
+    match out {
+        Ok(o) => o.status.success(),
+        Err(_) => false,
+    }
 }
 
 pub fn open_in_browser(wallpaper_id: &str) {

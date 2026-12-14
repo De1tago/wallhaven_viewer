@@ -1,0 +1,46 @@
+app-id: cc.wallhaven.Viewer
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: wallhaven-viewer
+
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  # Needed for browsing/saving wallpapers and setting local file as wallpaper.
+  - --filesystem=xdg-pictures
+  - --filesystem=xdg-download
+  - --filesystem=xdg-config/wallhaven-viewer:create
+  - --filesystem=xdg-cache/wallhaven_viewer_cache:create
+  # Open links in the default browser.
+  - --talk-name=org.freedesktop.portal.Desktop
+  - --talk-name=org.freedesktop.portal.OpenURI
+  # Wallpaper setting via portal (sandboxed). gsettings/plasma are host helpers
+  # and may be unavailable in the sandbox; app falls back gracefully.
+  - --talk-name=org.freedesktop.portal.Wallpaper
+  - --talk-name=org.freedesktop.impl.portal.Wallpaper
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/wallhaven-viewer/cargo
+
+modules:
+  - name: wallhaven-viewer
+    buildsystem: simple
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml --verbose
+      - cargo --offline build --release -p wallhaven-viewer --features ui-gtk
+      - install -Dm755 target/release/wallhaven-viewer /app/bin/wallhaven-viewer
+      - install -Dm644 data/applications/cc.wallhaven.Viewer.desktop /app/share/applications/cc.wallhaven.Viewer.desktop
+      - install -Dm644 data/icons/hicolor/128x128/apps/cc.wallhaven.Viewer.png /app/share/icons/hicolor/128x128/apps/cc.wallhaven.Viewer.png
+      - install -Dm644 data/icons/hicolor/256x256/apps/cc.wallhaven.Viewer.png /app/share/icons/hicolor/256x256/apps/cc.wallhaven.Viewer.png
+    sources:
+      - type: dir
+        path: ..
+      - cargo-sources.json
