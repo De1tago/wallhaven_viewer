@@ -15,6 +15,7 @@ finish-args:
   # Needed for browsing/saving wallpapers and setting local file as wallpaper.
   - --filesystem=xdg-pictures
   - --filesystem=xdg-download
+  - --filesystem=xdg-data/backgrounds:create
   - --filesystem=xdg-config/wallhaven-viewer:create
   - --filesystem=xdg-cache/wallhaven_viewer_cache:create
   # Open links in the default browser.

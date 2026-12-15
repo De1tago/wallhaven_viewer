@@ -60,6 +60,20 @@ pub fn paint_icon(ui: &egui::Ui, rect: egui::Rect, icon: Icon, size: f32, tint: 
 }
 
 fn render_svg(svg: &str, px: u32) -> egui::ColorImage {
+    let data = render_svg_rgba(svg, px, None);
+    egui::ColorImage::from_rgba_premultiplied([px as usize, px as usize], &data)
+}
+
+/// Render a white SVG icon into premultiplied RGBA bytes, optionally tinting
+/// white (`#ffffff`) shapes to `color`. Used by the native GTK4 frontend too.
+pub fn render_svg_rgba(svg: &str, px: u32, color: Option<[u8; 3]>) -> Vec<u8> {
+    let tinted;
+    let svg = if let Some([r, g, b]) = color {
+        tinted = svg.replace("#ffffff", &format!("#{r:02x}{g:02x}{b:02x}"));
+        tinted.as_str()
+    } else {
+        svg
+    };
     let mut pixmap = tiny_skia::Pixmap::new(px, px).expect("icon pixmap");
     let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).expect("icon svg");
 
@@ -70,7 +84,5 @@ fn render_svg(svg: &str, px: u32) -> egui::ColorImage {
     let transform = tiny_skia::Transform::from_scale(scale, scale);
 
     resvg::render(&tree, transform, &mut pixmap.as_mut());
-
-    let data = pixmap.data().to_vec(); // premultiplied RGBA
-    egui::ColorImage::from_rgba_premultiplied([px as usize, px as usize], &data)
+    pixmap.data().to_vec() // premultiplied RGBA
 }
