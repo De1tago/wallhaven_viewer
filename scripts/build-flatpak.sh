@@ -24,9 +24,9 @@ fi
 
 flatpak --user remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
 flatpak --user install -y flathub \
-  org.freedesktop.Platform//24.08 \
-  org.freedesktop.Sdk//24.08 \
-  org.freedesktop.Sdk.Extension.rust-stable//24.08
+  org.gnome.Platform//50 \
+  org.gnome.Sdk//50 \
+  org.freedesktop.Sdk.Extension.rust-stable//25.08
 
 flatpak-builder --force-clean --user --install build-dir ./flatpak/cc.wallhaven.Viewer.yml
 flatpak build-bundle "$HOME/.local/share/flatpak/repo" "$DIST/wallhaven-viewer.flatpak" cc.wallhaven.Viewer
