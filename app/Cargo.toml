@@ -11,7 +11,7 @@ readme = "../README.md"
 default = []
 # Native GTK4 frontend for Linux (same auto-select model as original).
 # The egui frontend remains the cross-platform / Qt-path UI.
-ui-gtk = ["dep:gtk4", "dep:glib", "dep:gdk4", "dep:gio"]
+ui-gtk = ["dep:gtk4", "dep:glib", "dep:gdk4", "dep:gio", "dep:libadwaita"]
 
 [dependencies]
 eframe = "0.38"

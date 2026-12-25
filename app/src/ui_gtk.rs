@@ -8,15 +8,16 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use gdk4::{MemoryFormat, MemoryTexture};
-use glib::variant::ToVariant;
 use glib::Bytes;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, ComboBoxText, CssProvider,
-    Entry, EventControllerMotion, FlowBox, FlowBoxChild, Image, Label, MenuButton, Orientation,
-    Overlay, Picture, PolicyType, Popover, ScrolledWindow, SelectionMode, SpinButton,
-    StyleContext, Switch, ToggleButton,
+    Align, Box as GtkBox, Button, ComboBoxText, CssProvider, Entry, EventControllerMotion, FlowBox,
+    FlowBoxChild, Image, Label, MenuButton, Orientation, Overlay, Picture, PolicyType, Popover,
+    ScrolledWindow, SelectionMode, SpinButton, StyleContext, Switch, ToggleButton,
 };
+use libadwaita as adw;
+use libadwaita::prelude::*;
+use libadwaita::{Application, ApplicationWindow};
 
 use crate::api::{
     self, SearchQuery, DOWNLOAD_TIMEOUT_SECS, INFO_LOAD_TIMEOUT_SECS, RATIO_OPTIONS,
@@ -179,114 +180,38 @@ fn refresh_icons(color: [u8; 3]) {
     });
 }
 
-const PORTAL_APPEARANCE_NS: &str = "org.freedesktop.appearance";
-const PORTAL_COLOR_SCHEME_KEY: &str = "color-scheme";
-
-thread_local! {
-    /// Keeps the session-bus connection (and its portal signal subscription)
-    /// alive for the lifetime of the UI.
-    static PORTAL_CONNECTION: RefCell<Option<gio::DBusConnection>> = const { RefCell::new(None) };
+/// AdwApplicationWindow has no built-in header bar; wrap our content with a
+/// ToolbarView + HeaderBar so windows keep native title/close controls and
+/// libadwaita styling.
+fn set_adw_content(win: &ApplicationWindow, root: &impl IsA<gtk4::Widget>) {
+    let toolbar_view = adw::ToolbarView::new();
+    toolbar_view.add_top_bar(&adw::HeaderBar::new());
+    toolbar_view.set_content(Some(root));
+    win.set_content(Some(&toolbar_view));
 }
 
-fn set_prefer_dark_theme(dark: bool) {
-    if let Some(settings) = gtk4::Settings::default() {
-        settings.set_gtk_application_prefer_dark_theme(dark);
-    }
-}
-
-/// Portal `color-scheme` values: 0 = no preference, 1 = dark, 2 = light.
-fn portal_scheme_is_dark(value: &glib::Variant) -> Option<bool> {
-    let inner = value.as_variant().unwrap_or_else(|| value.clone());
-    match inner.get::<u32>() {
-        Some(1) => Some(true),
-        Some(2) => Some(false),
-        _ => None,
-    }
-}
-
-/// Fallback for systems without the XDG Settings portal: read GNOME settings
-/// directly with the `gsettings` helper if it is available.
-fn gsettings_color_scheme_is_dark() -> Option<bool> {
-    let output = std::process::Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let scheme = String::from_utf8_lossy(&output.stdout).to_lowercase();
-    if scheme.contains("prefer-dark") {
-        return Some(true);
-    }
-    if scheme.contains("prefer-light") {
-        return Some(false);
-    }
-    if !scheme.contains("default") {
-        return None;
-    }
-    let theme = std::process::Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "gtk-theme"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase())
-        .unwrap_or_default();
-    Some(theme.contains("dark"))
-}
-
-/// Plain GTK4 (without libadwaita) does not always resolve the desktop
-/// dark/light preference at startup (notably under niri/xdg-desktop-portal).
-/// Query the portal once, apply it to GtkSettings, and follow later changes.
-fn apply_system_theme_at_startup() {
-    let Ok(conn) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
-        if let Some(dark) = gsettings_color_scheme_is_dark() {
-            set_prefer_dark_theme(dark);
+/// Re-tint bundled SVG icons whenever libadwaita's style manager switches
+/// between light and dark appearance.
+fn connect_theme_updates(window: &ApplicationWindow) {
+    // libadwaita follows the desktop color-scheme (portal / gsettings) on its
+    // own; we only need to know when dark mode changes to repaint our SVGs.
+    let weak = window.downgrade();
+    adw::StyleManager::default().connect_dark_notify(move |_| {
+        if let Some(win) = weak.upgrade() {
+            glib::idle_add_local_once(move || refresh_icons(icon_color(&win)));
         }
-        return;
-    };
+    });
 
-    conn.signal_subscribe(
-        Some("org.freedesktop.portal.Desktop"),
-        Some("org.freedesktop.portal.Settings"),
-        Some("SettingChanged"),
-        Some("/org/freedesktop/portal/desktop"),
-        None,
-        gio::DBusSignalFlags::NONE,
-        |_conn, _sender, _path, _iface, _signal, params| {
-            let ns = params.child_value(0).get::<String>();
-            let key = params.child_value(1).get::<String>();
-            if ns.as_deref() != Some(PORTAL_APPEARANCE_NS)
-                || key.as_deref() != Some(PORTAL_COLOR_SCHEME_KEY)
-            {
-                return;
-            }
-            if let Some(dark) = portal_scheme_is_dark(&params.child_value(2)) {
-                set_prefer_dark_theme(dark);
-            }
-        },
-    );
-
-    let params = (PORTAL_APPEARANCE_NS, PORTAL_COLOR_SCHEME_KEY).to_variant();
-    let reply = conn.call_sync(
-        Some("org.freedesktop.portal.Desktop"),
-        "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.Settings",
-        "Read",
-        Some(&params),
-        None,
-        gio::DBusCallFlags::NONE,
-        800,
-        gio::Cancellable::NONE,
-    );
-    let dark = match &reply {
-        Ok(reply) => portal_scheme_is_dark(&reply.child_value(0)),
-        Err(_) => gsettings_color_scheme_is_dark(),
-    };
-    if let Some(dark) = dark {
-        set_prefer_dark_theme(dark);
+    if let Some(gtk_settings) = gtk4::Settings::default() {
+        for prop in ["gtk-theme-name", "gtk-application-prefer-dark-theme"] {
+            let weak = window.downgrade();
+            gtk_settings.connect_notify_local(Some(prop), move |_, _| {
+                if let Some(win) = weak.upgrade() {
+                    glib::idle_add_local_once(move || refresh_icons(icon_color(&win)));
+                }
+            });
+        }
     }
-
-    PORTAL_CONNECTION.with(|slot| *slot.borrow_mut() = Some(conn));
 }
 
 fn svg_texture(svg: &str, px: u32, color: [u8; 3]) -> MemoryTexture {
@@ -431,8 +356,6 @@ fn build_ui(app: &Application) {
 
     gtk4::Window::set_default_icon_name("cc.wallhaven.Viewer");
 
-    apply_system_theme_at_startup();
-
     let window = ApplicationWindow::builder()
         .application(app)
         .title("Wallhaven Viewer")
@@ -450,16 +373,7 @@ fn build_ui(app: &Application) {
     let color = icon_color(&window);
 
     // Re-tint the bundled SVG icons when the desktop switches light/dark.
-    if let Some(gtk_settings) = gtk4::Settings::default() {
-        for prop in ["gtk-theme-name", "gtk-application-prefer-dark-theme"] {
-            let weak = window.downgrade();
-            gtk_settings.connect_notify_local(Some(prop), move |_, _| {
-                if let Some(win) = weak.upgrade() {
-                    glib::idle_add_local_once(move || refresh_icons(icon_color(&win)));
-                }
-            });
-        }
-    }
+    connect_theme_updates(&window);
 
     // ---- Row 1: nav left, search right, menu (original QML/GTK toolbar) ----
     let top = GtkBox::new(Orientation::Horizontal, 10);
@@ -659,7 +573,7 @@ fn build_ui(app: &Application) {
     root.append(&filters_scrolled);
     root.append(&scrolled);
     root.append(&status);
-    window.set_child(Some(&root));
+    set_adw_content(&window, &root);
 
     let st: AppRef = Rc::new(RefCell::new(State {
         settings,
@@ -1550,7 +1464,7 @@ fn open_full_view(st: AppRef, r: UiRefs, item: WallpaperItem) {
     root.append(&tags_scrolled);
     root.append(&actions);
     root.append(&status);
-    win.set_child(Some(&root));
+    set_adw_content(&win, &root);
 
     if initial_local.is_some() {
         save_btn.set_sensitive(false);
@@ -1935,7 +1849,7 @@ fn show_settings_dialog(st: AppRef, r: UiRefs) {
     root.append(&cols_row);
     root.append(&gnome_row);
     root.append(&actions);
-    win.set_child(Some(&root));
+    set_adw_content(&win, &root);
 
     {
         let win2 = win.clone();
@@ -2084,6 +1998,6 @@ fn show_about_dialog(parent: &ApplicationWindow) {
     root.append(&version);
     root.append(&copyright);
     root.append(&close_row);
-    win.set_child(Some(&root));
+    set_adw_content(&win, &root);
     win.present();
 }

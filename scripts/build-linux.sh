@@ -22,6 +22,15 @@ if ! pkg-config --exists gtk4; then
   exit 1
 fi
 
+if ! pkg-config --exists libadwaita-1; then
+  echo "libadwaita development files not found." >&2
+  echo "Install them first, e.g.:" >&2
+  echo "  Debian/Ubuntu: sudo apt-get install -y libadwaita-1-dev" >&2
+  echo "  Fedora:        sudo dnf install libadwaita-devel" >&2
+  echo "  Arch:          sudo pacman -S libadwaita" >&2
+  exit 1
+fi
+
 CARGO_TARGET_DIR_VALUE="${CARGO_TARGET_DIR:-$ROOT/target}"
 CARGO_TARGET_DIR="$CARGO_TARGET_DIR_VALUE" cargo build --release -p wallhaven-viewer --features ui-gtk
 
