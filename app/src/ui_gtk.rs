@@ -42,12 +42,12 @@ const ICON_TRASH: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 
 const APP_CSS: &str = r#"
 .toolbar-icon-button { min-width: 40px; min-height: 34px; padding: 0; }
-.toolbar-icon-button:checked { background-color: #3daee9; color: #ffffff; }
+.toolbar-icon-button:checked { background-color: @accent_bg_color; color: @accent_fg_color; }
 .inline-icon-button { min-width: 28px; min-height: 28px; padding: 0; }
 .menu-item { padding: 8px 12px; min-width: 190px; }
 .thumbnail { padding: 0; border-radius: 6px; box-shadow: none; }
 .thumbnail:hover { box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2); }
-.thumbnail.downloaded { border: 2px solid #3daee9; border-radius: 6px; }
+.thumbnail.downloaded { border: 2px solid @accent_bg_color; border-radius: 6px; }
 .downloaded-badge {
     background-color: #2ecc71;
     color: #ffffff;
@@ -66,7 +66,7 @@ const APP_CSS: &str = r#"
     font-size: 11px;
 }
 .linked > button { min-height: 34px; }
-.linked > button:checked { background-color: #3daee9; color: #ffffff; }
+.linked > button:checked { background-color: @accent_bg_color; color: @accent_fg_color; }
 .pill { border-radius: 20px; padding: 6px 12px; }
 .full-image-area { background-color: #111111; border-radius: 12px; }
 .about-title { font-size: 20px; font-weight: bold; }
