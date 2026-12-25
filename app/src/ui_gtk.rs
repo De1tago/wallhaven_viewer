@@ -71,8 +71,6 @@ const APP_CSS: &str = r#"
 .error { background-color: #da4453; color: #ffffff; border-radius: 8px; padding: 10px; }
 "#;
 
-const ICON_COLOR_LIGHT: [u8; 3] = [0x31, 0x36, 0x3b];
-const ICON_COLOR_DARK: [u8; 3] = [0xef, 0xf0, 0xf1];
 const ICON_COLOR_ON_ACCENT: [u8; 3] = [0xfc, 0xfc, 0xfc];
 
 #[derive(Clone)]
@@ -154,23 +152,30 @@ pub fn run(_screenshot: Option<PathBuf>) -> Result<(), String> {
     }
 }
 
-fn is_dark_theme() -> bool {
-    gtk4::Settings::default()
-        .map(|s| {
-            s.is_gtk_application_prefer_dark_theme()
-                || s.gtk_theme_name()
-                    .map(|n| n.to_lowercase().contains("dark"))
-                    .unwrap_or(false)
-        })
-        .unwrap_or(false)
+/// Use the real GTK theme foreground instead of guessing dark mode from the
+/// theme name: GNOME/Flatpak dark style is often exposed as `Adwaita` plus a
+/// dark color scheme, which made hard-coded dark icons invisible.
+fn icon_color(widget: &impl IsA<gtk4::Widget>) -> [u8; 3] {
+    let rgba = widget.as_ref().style_context().color();
+    let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    [channel(rgba.red()), channel(rgba.green()), channel(rgba.blue())]
 }
 
-fn icon_color() -> [u8; 3] {
-    if is_dark_theme() {
-        ICON_COLOR_DARK
-    } else {
-        ICON_COLOR_LIGHT
-    }
+thread_local! {
+    /// Callbacks that repaint bundled SVG icons in the current theme colour.
+    static ICON_UPDATERS: RefCell<Vec<Box<dyn Fn([u8; 3])>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn register_icon_updater(f: impl Fn([u8; 3]) + 'static) {
+    ICON_UPDATERS.with(|updaters| updaters.borrow_mut().push(Box::new(f)));
+}
+
+fn refresh_icons(color: [u8; 3]) {
+    ICON_UPDATERS.with(|updaters| {
+        for update in updaters.borrow().iter() {
+            update(color);
+        }
+    });
 }
 
 fn svg_texture(svg: &str, px: u32, color: [u8; 3]) -> MemoryTexture {
@@ -194,7 +199,19 @@ fn svg_image(svg: &str, px: u32, color: [u8; 3]) -> Image {
 }
 
 fn icon_image(icon: Icon, px: u32, color: [u8; 3]) -> Image {
-    svg_image(icon.svg(), px, color)
+    themed_svg_image(icon.svg(), px, color)
+}
+
+/// Build an icon image that re-renders itself when the GTK theme changes.
+fn themed_svg_image(svg: &'static str, px: u32, color: [u8; 3]) -> Image {
+    let img = svg_image(svg, px, color);
+    let weak = img.downgrade();
+    register_icon_updater(move |new_color| {
+        if let Some(img) = weak.upgrade() {
+            img.set_paintable(Some(&svg_texture(svg, px, new_color)));
+        }
+    });
+    img
 }
 
 fn toolbar_icon_button(icon: Icon, tooltip: &str, color: [u8; 3]) -> Button {
@@ -317,27 +334,61 @@ fn build_ui(app: &Application) {
     root.set_margin_start(8);
     root.set_margin_end(8);
 
-    let color = icon_color();
+    let color = icon_color(&window);
+
+    // Re-tint the bundled SVG icons when the desktop switches light/dark.
+    if let Some(gtk_settings) = gtk4::Settings::default() {
+        for prop in ["gtk-theme-name", "gtk-application-prefer-dark-theme"] {
+            let weak = window.downgrade();
+            gtk_settings.connect_notify_local(Some(prop), move |_, _| {
+                if let Some(win) = weak.upgrade() {
+                    glib::idle_add_local_once(move || refresh_icons(icon_color(&win)));
+                }
+            });
+        }
+    }
 
     // ---- Row 1: nav left, search right, menu (original QML/GTK toolbar) ----
     let top = GtkBox::new(Orientation::Horizontal, 10);
     let refresh_btn = toolbar_icon_button(Icon::Refresh, "Обновить", color);
 
     let downloaded_toggle = ToggleButton::new();
-    let dl_tex_normal = svg_texture(Icon::Download.svg(), 18, color);
-    let dl_tex_active = svg_texture(Icon::Download.svg(), 18, ICON_COLOR_ON_ACCENT);
-    let dl_img = Image::from_paintable(Some(&dl_tex_normal));
+    let dl_img = Image::from_paintable(Some(&svg_texture(
+        Icon::Download.svg(),
+        18,
+        color,
+    )));
     dl_img.set_pixel_size(18);
+    let dl_active = Rc::new(Cell::new(false));
+    {
+        let weak = dl_img.downgrade();
+        let active = dl_active.clone();
+        register_icon_updater(move |new_color| {
+            if let Some(img) = weak.upgrade() {
+                let tint = if active.get() {
+                    ICON_COLOR_ON_ACCENT
+                } else {
+                    new_color
+                };
+                img.set_paintable(Some(&svg_texture(Icon::Download.svg(), 18, tint)));
+            }
+        });
+    }
     downloaded_toggle.set_child(Some(&dl_img));
     downloaded_toggle.set_tooltip_text(Some("Только скачанные обои"));
     downloaded_toggle.add_css_class("toolbar-icon-button");
     downloaded_toggle.set_size_request(40, 34);
     {
         let img = dl_img.clone();
-        let normal = dl_tex_normal.clone();
-        let active = dl_tex_active.clone();
+        let active = dl_active.clone();
         downloaded_toggle.connect_toggled(move |btn| {
-            img.set_paintable(Some(if btn.is_active() { &active } else { &normal }));
+            active.set(btn.is_active());
+            let tint = if btn.is_active() {
+                ICON_COLOR_ON_ACCENT
+            } else {
+                color
+            };
+            img.set_paintable(Some(&svg_texture(Icon::Download.svg(), 18, tint)));
         });
     }
 
@@ -1287,7 +1338,7 @@ fn open_full_view(st: AppRef, r: UiRefs, item: WallpaperItem) {
         .build();
     win.set_icon_name(Some("cc.wallhaven.Viewer"));
 
-    let color = icon_color();
+    let color = icon_color(&r.window);
     let root = GtkBox::new(Orientation::Vertical, 8);
     root.set_margin_top(10);
     root.set_margin_bottom(10);
@@ -1720,10 +1771,10 @@ fn show_settings_dialog(st: AppRef, r: UiRefs) {
     path_entry.set_text(&settings_snap.download_path);
     path_entry.set_placeholder_text(Some("Не выбрана (по умолчанию: Загрузки/Wallhaven)"));
     let browse = Button::new();
-    browse.set_child(Some(&svg_image(ICON_FOLDER, 16, icon_color())));
+    browse.set_child(Some(&themed_svg_image(ICON_FOLDER, 16, icon_color(&r.window))));
     browse.set_tooltip_text(Some("Выбрать папку"));
     let clear_path = Button::new();
-    clear_path.set_child(Some(&svg_image(ICON_TRASH, 16, icon_color())));
+    clear_path.set_child(Some(&themed_svg_image(ICON_TRASH, 16, icon_color(&r.window))));
     clear_path.set_tooltip_text(Some("Очистить"));
     path_row.append(&path_entry);
     path_row.append(&browse);
