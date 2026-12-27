@@ -3,5 +3,6 @@
 **/*.rs.bk
 .DS_Store
 Thumbs.db
-
+AGENTS.md
 /dist
+/.build-target

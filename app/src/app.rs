@@ -61,6 +61,8 @@ pub struct WallhavenApp {
 
     info: Option<(String, Instant)>,
     full_view: Option<FullView>,
+    full_center_pending: bool,
+    full_position: Option<egui::Pos2>,
 
     settings_open: bool,
     settings_center_pending: bool,
@@ -69,6 +71,10 @@ pub struct WallhavenApp {
     settings_buf_download_path: String,
     settings_buf_columns: i64,
     about_open: bool,
+
+    system_accent: Color32,
+    main_was_focused: bool,
+    last_dark_theme: Option<bool>,
 
     screenshot_path: Option<PathBuf>,
     screenshot_requested: bool,
@@ -104,6 +110,8 @@ impl WallhavenApp {
             failed_images: HashSet::new(),
             info: None,
             full_view: None,
+            full_center_pending: false,
+            full_position: None,
             settings_open: false,
             settings_center_pending: false,
             settings_position: None,
@@ -111,6 +119,9 @@ impl WallhavenApp {
             settings_buf_download_path: String::new(),
             settings_buf_columns: DEFAULT_COLUMNS as i64,
             about_open: false,
+            system_accent: crate::theme::system_accent(),
+            main_was_focused: true,
+            last_dark_theme: None,
             screenshot_path,
             screenshot_requested: false,
             frames: 0,
@@ -518,6 +529,7 @@ impl WallhavenApp {
             tags_loaded: false,
             status,
         });
+        self.full_center_pending = true;
         self.load_tags(id); // loadTags
     }
 }
@@ -532,7 +544,15 @@ impl eframe::App for WallhavenApp {
         if self.ctx.is_none() {
             self.ctx = Some(ctx.clone());
         }
-        let theme = theme_for(&ctx);
+        let dark = ctx.theme() == egui::Theme::Dark;
+        let focused = ctx.input(|i| i.focused);
+        let accent_changed = self.last_dark_theme.is_some_and(|last| last != dark);
+        if accent_changed || (focused && !self.main_was_focused) {
+            self.system_accent = crate::theme::system_accent();
+        }
+        self.main_was_focused = focused;
+        self.last_dark_theme = Some(dark);
+        let theme = theme_for(&ctx, self.system_accent);
         apply_theme(&ctx, &theme);
 
         self.drain_events(&ctx);
@@ -803,8 +823,8 @@ impl WallhavenApp {
         if self.full_view.is_none() {
             return;
         }
-        let mut open = true;
-        let mut close_clicked = false;
+        const FULL_W: f32 = 1000.0;
+        const FULL_H: f32 = 700.0;
         let (id, full_url, local_path, tags, status, has_local) = {
             let fv = self.full_view.as_ref().unwrap();
             (
@@ -818,77 +838,120 @@ impl WallhavenApp {
         };
         let title = format!("Wallhaven — ID: {id}"); // FullImageView title
 
-        egui::Window::new(title)
-            .open(&mut open)
-            .default_size(Vec2::new(1000.0, 700.0)) // 1000x700
-            .min_size(Vec2::new(400.0, 300.0)) // min 400x300
-            .collapsible(false)
-            .show(ctx, |ui| {
-                // image area (fullUrl, PreserveAspectFit, dark #111)
-                let img_key = full_url.clone();
-                self.request_image(img_key.clone(), full_url.clone(), ctx);
-                let avail = ui.available_size();
-                let img_h = (avail.y - 140.0).max(100.0);
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(avail.x, img_h), egui::Sense::hover());
-                let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, CornerRadius::same(12), FULL_VIEW_DARK);
-                if let Some(tex) = self.textures.get(&img_key) {
-                    let tex_size = tex.size_vec2();
-                    let scale = (rect.width() / tex_size.x).min(rect.height() / tex_size.y);
-                    let size = tex_size * scale;
-                    let center = rect.center();
-                    let img_rect = egui::Rect::from_center_size(center, size);
-                    painter.image(tex.id(), img_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-                } else if self.failed_images.contains(&img_key) {
-                    painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Не удалось загрузить изображение", egui::FontId::proportional(14.0), theme.text);
-                } else {
-                    painter.text(rect.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(18.0), theme.text);
-                }
+        // FullImageView.qml is a separate top-level resizable window (1000x700,
+        // min 400x300). Center it once over the main window; keep its position
+        // on subsequent opens and while the user moves it.
+        let place_pending = self.full_center_pending;
+        self.full_center_pending = false;
+        let initial_position = if place_pending {
+            self.full_position.or_else(|| {
+                ctx.input(|i| {
+                    i.viewport()
+                        .inner_rect
+                        .or(i.viewport().outer_rect)
+                        .map(|r| {
+                            egui::pos2(
+                                r.center().x - FULL_W / 2.0,
+                                r.center().y - FULL_H / 2.0,
+                            )
+                        })
+                })
+            })
+        } else {
+            self.full_position
+        };
 
-                // status
-                if !status.is_empty() {
-                    ui.label(egui::RichText::new(status).color(theme.text));
-                } else if has_local {
-                    ui.label(egui::RichText::new(format!("Скачано: {local_path}")).color(theme.text));
-                }
+        let mut viewport = egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size([FULL_W, FULL_H])
+            .with_min_inner_size([400.0, 300.0])
+            .with_resizable(true);
+        if let Some(pos) = initial_position {
+            viewport = viewport.with_position(pos);
+        }
 
-                // tags (clickable -> search by tag)
-                let mut clicked_tag: Option<String> = None;
-                if !tags.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        for t in &tags {
-                            if ui.add(egui::Button::new(egui::RichText::new(t).color(theme.accent)).corner_radius(CornerRadius::same(15))).clicked() {
-                                clicked_tag = Some(t.clone());
-                            }
-                        }
-                    });
-                }
-                if let Some(t) = clicked_tag {
-                    self.search_by_tag(t);
-                }
-
-                // actions
-                ui.horizontal(|ui| {
-                    // FullImageView: enabled: img.status === Image.Ready (full image loaded).
-                    let save_enabled = self.textures.contains_key(&img_key);
-                    if accent_button(ui, "Сохранить", save_enabled, theme).clicked() {
-                        self.save_to(full_url.clone(), id.clone(), String::new());
+        let mut do_close = false;
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("full_view"),
+            viewport,
+            |ui, _class| {
+                let saved_rect = ui.ctx().input(|i| {
+                    let vp = i.viewport();
+                    if vp.close_requested() {
+                        do_close = true;
                     }
-                    if accent_button(ui, "Установить обои", has_local, theme).clicked() {
-                        self.set_wallpaper(local_path.clone());
-                    }
-                    if ui.button("Открыть на сайте").clicked() {
-                        wallpaper::open_in_browser(&id);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Закрыть").clicked() {
-                            close_clicked = true;
-                        }
-                    });
+                    vp.inner_rect.or(vp.outer_rect)
                 });
-            });
+                if let Some(rect) = saved_rect {
+                    self.full_position = Some(rect.min);
+                }
 
-        if !open || close_clicked {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(theme.window).inner_margin(egui::Margin::same(16)))
+                    .show_inside(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 12.0);
+                        // image area (fullUrl, PreserveAspectFit, dark #111)
+                        let img_key = full_url.clone();
+                        self.request_image(img_key.clone(), full_url.clone(), ui.ctx());
+                        let avail = ui.available_size();
+                        let img_h = (avail.y - 140.0).max(100.0);
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(avail.x, img_h), egui::Sense::hover());
+                        let painter = ui.painter_at(rect);
+                        painter.rect_filled(rect, CornerRadius::same(12), FULL_VIEW_DARK);
+                        if let Some(tex) = self.textures.get(&img_key) {
+                            let tex_size = tex.size_vec2();
+                            let scale = (rect.width() / tex_size.x).min(rect.height() / tex_size.y);
+                            let size = tex_size * scale;
+                            let center = rect.center();
+                            let img_rect = egui::Rect::from_center_size(center, size);
+                            painter.image(tex.id(), img_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                        } else if self.failed_images.contains(&img_key) {
+                            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Не удалось загрузить изображение", egui::FontId::proportional(14.0), theme.text);
+                        } else {
+                            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(18.0), theme.text);
+                        }
+
+                        // status
+                        if !status.is_empty() {
+                            ui.label(egui::RichText::new(status.as_str()).color(theme.text));
+                        } else if has_local {
+                            ui.label(egui::RichText::new(format!("Скачано: {local_path}")).color(theme.text));
+                        }
+
+                        // tags (clickable -> search by tag)
+                        let mut clicked_tag: Option<String> = None;
+                        if !tags.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                for t in &tags {
+                                    if ui.add(egui::Button::new(egui::RichText::new(t).color(theme.accent)).corner_radius(CornerRadius::same(15))).clicked() {
+                                        clicked_tag = Some(t.clone());
+                                    }
+                                }
+                            });
+                        }
+                        if let Some(t) = clicked_tag {
+                            self.search_by_tag(t);
+                        }
+
+                        // actions
+                        ui.horizontal(|ui| {
+                            // FullImageView: enabled: img.status === Image.Ready (full image loaded).
+                            let save_enabled = self.textures.contains_key(&img_key);
+                            if accent_button(ui, "Сохранить", save_enabled, theme).clicked() {
+                                self.save_to(full_url.clone(), id.clone(), String::new());
+                            }
+                            if accent_button(ui, "Установить обои", has_local, theme).clicked() {
+                                self.set_wallpaper(local_path.clone());
+                            }
+                            if ui.button("Открыть на сайте").clicked() {
+                                wallpaper::open_in_browser(&id);
+                            }
+                        });
+                    });
+            },
+        );
+
+        if do_close {
             self.full_view = None;
         }
     }
