@@ -63,6 +63,8 @@ pub struct WallhavenApp {
     full_view: Option<FullView>,
 
     settings_open: bool,
+    settings_center_pending: bool,
+    settings_position: Option<egui::Pos2>,
     settings_buf_api_key: String,
     settings_buf_download_path: String,
     settings_buf_columns: i64,
@@ -103,6 +105,8 @@ impl WallhavenApp {
             info: None,
             full_view: None,
             settings_open: false,
+            settings_center_pending: false,
+            settings_position: None,
             settings_buf_api_key: String::new(),
             settings_buf_download_path: String::new(),
             settings_buf_columns: DEFAULT_COLUMNS as i64,
@@ -501,6 +505,7 @@ impl WallhavenApp {
         self.settings_buf_download_path = self.settings.download_path.clone();
         self.settings_buf_columns = self.settings.columns_num() as i64;
         self.settings_open = true;
+        self.settings_center_pending = true;
     }
 
     fn open_full(&mut self, id: String, full_url: String, local_path: String) {
@@ -573,23 +578,38 @@ impl eframe::App for WallhavenApp {
                         }
                     });
 
-                    // search field + integrated buttons, pinned right
+                    // search field + integrated buttons, pinned right.
+                    // Outer size matches toolbar buttons in height (34) and stays 250 wide:
+                    // stroke 1px each side, horizontal padding 6.
                     let mut trigger_search = false;
+                    const SEARCH_STROKE: f32 = 1.0;
+                    const SEARCH_PAD_X: f32 = 6.0;
+                    let search_inner = Vec2::new(
+                        250.0 - SEARCH_PAD_X * 2.0 - SEARCH_STROKE * 2.0,
+                        TOOL_BUTTON_SIZE - SEARCH_STROKE * 2.0,
+                    );
                     egui::Frame::NONE
                         .fill(theme.base)
-                        .stroke(egui::Stroke::new(1.0, theme.border_soft))
+                        .stroke(egui::Stroke::new(SEARCH_STROKE, theme.border_soft))
                         .corner_radius(CornerRadius::same(4))
                         .inner_margin(egui::Margin::symmetric(6, 0))
                         .show(ui, |ui| {
-                            ui.set_width(380.0_f32.min(460.0));
-                            ui.horizontal(|ui| {
+                            ui.set_width(search_inner.x);
+                            ui.set_height(search_inner.y);
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 if inline_icon_button(ui, Icon::Search, "Найти", theme).clicked() {
                                     trigger_search = true;
                                 }
+                                let clear_reserve = if self.query.is_empty() {
+                                    0.0
+                                } else {
+                                    22.0 + ui.spacing().item_spacing.x
+                                };
+                                let text_w = (ui.available_width() - clear_reserve).max(1.0);
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.query)
                                         .hint_text("Поиск обоев (например, cyberpunk)…")
-                                        .desired_width(f32::INFINITY)
+                                        .desired_width(text_w)
                                         .frame(egui::Frame::NONE),
                                 );
                                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -877,57 +897,127 @@ impl WallhavenApp {
         if !self.settings_open {
             return;
         }
-        let mut open = self.settings_open;
+        const SETTINGS_W: f32 = 480.0;
+        const SETTINGS_H: f32 = 360.0;
         let mut do_close = false;
         let mut do_save = false;
-        // Fully copies original SettingsDialog.qml: title Настройки, 480x360,
-        // margins 20, spacing 14, same labels/placeholders/buttons/sizes.
-        egui::Window::new("Настройки")
-            .open(&mut open)
-            .default_size(Vec2::new(480.0, 360.0)) // 480x360
-            .collapsible(false)
-            .frame(egui::Frame::window(&ctx.style_of(ctx.theme())).inner_margin(egui::Margin::same(20))) // ColumnLayout margins=20
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 14.0); // ColumnLayout spacing=14, RowLayout spacing=8
 
-                ui.label(egui::RichText::new("API Ключ (для NSFW/Sketchy):").color(theme.text)); // API Ключ (для NSFW/Sketchy):
-                ui.add(egui::TextEdit::singleline(&mut self.settings_buf_api_key).hint_text("Вставьте ключ из wallhaven.cc").desired_width(f32::INFINITY).margin(egui::Margin::symmetric(12, 9))); // padding 12/9
+        // Center the new window once over the main window (original openFloating);
+        // when reopened, keep the position where the user last left it.
+        let place_pending = self.settings_center_pending;
+        self.settings_center_pending = false;
+        let initial_position = if place_pending {
+            self.settings_position.or_else(|| {
+                ctx.input(|i| {
+                    i.viewport()
+                        .inner_rect
+                        .or(i.viewport().outer_rect)
+                        .map(|r| {
+                            egui::pos2(
+                                r.center().x - SETTINGS_W / 2.0,
+                                r.center().y - SETTINGS_H / 2.0,
+                            )
+                        })
+                })
+            })
+        } else {
+            self.settings_position
+        };
 
-                ui.label(egui::RichText::new("Папка для сохранения:").color(theme.text));
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.settings_buf_download_path).hint_text("Не выбрана (по умолчанию: Загрузки/Wallhaven)").desired_width(f32::INFINITY).margin(egui::Margin::symmetric(12, 9)));
-                    if ui.add(egui::Button::new("Обзор…").min_size(Vec2::new(96.0, 36.0))).clicked() { // implicitWidth=96 height=36
-                        let start = if self.settings_buf_download_path.is_empty() { settings::home_dir() } else { PathBuf::from(&self.settings_buf_download_path) };
-                        if let Some(folder) = rfd::FileDialog::new().set_directory(start).set_title("Выберите папку для сохранения").pick_folder() {
-                            self.settings_buf_download_path = folder.to_string_lossy().to_string();
-                        }
-                    }
-                    if ui.add(egui::Button::new("Очистить").min_size(Vec2::new(96.0, 36.0))).clicked() { // implicitWidth=96 height=36
-                        self.settings_buf_download_path.clear();
-                    }
-                });
+        // Original SettingsDialog.qml: separate non-modal Top-Level Window,
+        // title "Настройки", fixed 480x360, margins 20, spacing 14.
+        let mut viewport = egui::ViewportBuilder::default()
+            .with_title("Настройки")
+            .with_inner_size([SETTINGS_W, SETTINGS_H])
+            .with_min_inner_size([SETTINGS_W, SETTINGS_H])
+            .with_max_inner_size([SETTINGS_W, SETTINGS_H])
+            .with_resizable(false)
+            .with_close_button(true)
+            .with_minimize_button(false)
+            .with_maximize_button(false);
+        if let Some(pos) = initial_position {
+            viewport = viewport.with_position(pos);
+        }
 
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Колонок в сетке:").color(theme.text));
-                    ui.add(egui::DragValue::new(&mut self.settings_buf_columns).range(MIN_SETTING_COLUMNS..=MAX_SETTING_COLUMNS)); // SpinBox 2..10
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // AppButton cancel 100x36 + accent save 100x36, bottom-right
-                    if ui.add(
-                        egui::Button::new(egui::RichText::new("Сохранить").color(theme.highlighted_text))
-                            .fill(theme.accent)
-                            .stroke(egui::Stroke::new(1.0, darken(theme.accent, 1.2)))
-                            .corner_radius(CornerRadius::same(4))
-                            .min_size(Vec2::new(100.0, 36.0)),
-                    ).clicked() {
-                        do_save = true;
-                    }
-                    if ui.add(egui::Button::new("Отмена").min_size(Vec2::new(100.0, 36.0))).clicked() {
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("settings"),
+            viewport,
+            |ui, _class| {
+                let saved_rect = ui.ctx().input(|i| {
+                    let vp = i.viewport();
+                    if vp.close_requested() {
                         do_close = true;
                     }
+                    vp.inner_rect.or(vp.outer_rect)
                 });
-            });
+                if let Some(rect) = saved_rect {
+                    self.settings_position = Some(rect.min);
+                }
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(theme.window).inner_margin(egui::Margin::same(20)))
+                    .show_inside(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 14.0); // ColumnLayout spacing=14, RowLayout spacing=8
+                        let panel_width = ui.available_width();
+
+                        ui.label(egui::RichText::new("API Ключ (для NSFW/Sketchy):").color(theme.text)); // API Ключ (для NSFW/Sketchy):
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings_buf_api_key)
+                                .hint_text("Вставьте ключ из wallhaven.cc")
+                                .desired_width(panel_width)
+                                .margin(egui::Margin::symmetric(12, 9)),
+                        ); // padding 12/9
+
+                        ui.label(egui::RichText::new("Папка для сохранения:").color(theme.text));
+                        let row_width = ui.available_width();
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0; // RowLayout spacing=8
+                            const BTN_W: f32 = 96.0;
+                            let field_w = (row_width - BTN_W * 2.0 - 8.0 * 2.0).max(80.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_buf_download_path)
+                                    .hint_text("Не выбрана (по умолчанию: Загрузки/Wallhaven)")
+                                    .desired_width(field_w)
+                                    .margin(egui::Margin::symmetric(12, 9)),
+                            );
+                            if ui.add(egui::Button::new("Обзор…").min_size(Vec2::new(BTN_W, 36.0))).clicked() { // implicitWidth=96 height=36
+                                let start = if self.settings_buf_download_path.is_empty() { settings::home_dir() } else { PathBuf::from(&self.settings_buf_download_path) };
+                                if let Some(folder) = rfd::FileDialog::new().set_directory(start).set_title("Выберите папку для сохранения").pick_folder() {
+                                    self.settings_buf_download_path = folder.to_string_lossy().to_string();
+                                }
+                            }
+                            if ui.add(egui::Button::new("Очистить").min_size(Vec2::new(BTN_W, 36.0))).clicked() { // implicitWidth=96 height=36
+                                self.settings_buf_download_path.clear();
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0; // RowLayout spacing=12
+                            ui.label(egui::RichText::new("Колонок в сетке:").color(theme.text));
+                            ui.add(egui::DragValue::new(&mut self.settings_buf_columns).range(MIN_SETTING_COLUMNS..=MAX_SETTING_COLUMNS)); // SpinBox 2..10
+                        });
+
+                        // Bottom-right buttons (ColumnLayout: spacer, then cancel + save).
+                        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Max), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                // AppButton cancel 100x36 + accent save 100x36, bottom-right
+                                if ui.add(
+                                    egui::Button::new(egui::RichText::new("Сохранить").color(theme.highlighted_text))
+                                        .fill(theme.accent)
+                                        .stroke(egui::Stroke::new(1.0, darken(theme.accent, 1.2)))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .min_size(Vec2::new(100.0, 36.0)),
+                                ).clicked() {
+                                    do_save = true;
+                                }
+                                if ui.add(egui::Button::new("Отмена").min_size(Vec2::new(100.0, 36.0))).clicked() {
+                                    do_close = true;
+                                }
+                            });
+                        });
+                    });
+            },
+        );
 
         if do_save {
             // apiKey setter strips whitespace
@@ -944,7 +1034,7 @@ impl WallhavenApp {
                 self.search(q);
             }
             self.settings_open = false;
-        } else if do_close || !open {
+        } else if do_close {
             self.settings_open = false;
         }
     }
