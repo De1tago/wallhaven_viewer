@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 use eframe::egui::{Color32, CornerRadius, TextureHandle, Vec2};
 use eframe::egui;
 
-use crate::api::{self, SearchQuery, DOWNLOAD_TIMEOUT_SECS, INFO_LOAD_TIMEOUT_SECS, RATIO_OPTIONS, RESOLUTION_OPTIONS, SEARCH_TIMEOUT_SECS, SORT_OPTIONS};
+use crate::api::{
+    self, SearchQuery, DOWNLOAD_TIMEOUT_SECS, INFO_LOAD_TIMEOUT_SECS, RATIO_LABELS,
+    RESOLUTION_LABELS, SEARCH_TIMEOUT_SECS, SORT_OPTIONS,
+};
 use crate::cache::{self, CACHE_MAX_AGE_DAYS, CACHE_MAX_TOTAL_MB};
 use crate::events::Event;
 use crate::icons::Icon;
@@ -17,7 +20,7 @@ use crate::images;
 use crate::layout::*;
 use crate::models::WallpaperItem;
 use crate::settings::{self, Settings};
-use crate::theme::{apply_theme, darken, theme_for, Theme, FULL_VIEW_DARK};
+use crate::theme::{apply_theme, darken, theme_for, Theme, DEFAULT_ACCENT, FULL_VIEW_DARK};
 use crate::wallpaper;
 use crate::widgets::*;
 
@@ -32,6 +35,61 @@ struct FullView {
     tags: Vec<String>,
     tags_loaded: bool,
     status: String,
+}
+
+/// Scan the configured download folder: non-recursive *.jpg/*.jpeg/*.png,
+/// sorted by id with the same extension precedence as the Python glob groups.
+/// Runs on a background thread; the result is delivered via events.
+fn scan_downloaded_map(download_path: &str) -> BTreeMap<String, String> {
+    let raw = settings::normalize_path(download_path);
+    let mut dir = if raw.is_empty() {
+        cache::default_download_dir()
+    } else {
+        PathBuf::from(raw)
+    };
+    if !dir.is_absolute() {
+        if let Ok(cwd) = std::env::current_dir() {
+            dir = cwd.join(dir);
+        }
+    }
+    let mut map = BTreeMap::new();
+    let Ok(read_dir) = std::fs::read_dir(&dir) else {
+        return map;
+    };
+    let mut entries: Vec<(u8, String, PathBuf)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let group = match ext.as_str() {
+            "jpg" => 0u8,
+            "jpeg" => 1,
+            "png" => 2,
+            _ => continue,
+        };
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        entries.push((group, name, path));
+    }
+    // backend.scan_downloaded globs extension groups in order *.jpg, *.jpeg,
+    // *.png; a later group overwrites the same wallpaper id.
+    entries.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    for (_, name, path) in entries {
+        let w_id = cache::extract_wallpaper_id(&name);
+        if !w_id.is_empty() {
+            map.insert(w_id, path.to_string_lossy().to_string());
+        }
+    }
+    map
 }
 
 // ---------------------------------------------------------------------------
@@ -71,8 +129,12 @@ pub struct WallhavenApp {
     settings_buf_download_path: String,
     settings_buf_columns: i64,
     about_open: bool,
+    about_center_pending: bool,
+    about_position: Option<egui::Pos2>,
+    about_icon: Option<TextureHandle>,
 
     system_accent: Color32,
+    accent_refresh_pending: bool,
     main_was_focused: bool,
     last_dark_theme: Option<bool>,
 
@@ -90,6 +152,14 @@ impl WallhavenApp {
 
         // background cache cleanup (backend._cleanup_cache_async -> clean_cache(7,300))
         std::thread::spawn(|| cache::clean_cache(CACHE_MAX_AGE_DAYS, Some(CACHE_MAX_TOTAL_MB)));
+
+        // Initial download scan happens off the UI thread.
+        let scan_tx = tx.clone();
+        let scan_path = settings.download_path.clone();
+        std::thread::spawn(move || {
+            let map = scan_downloaded_map(&scan_path);
+            let _ = scan_tx.send(Event::DownloadedScanned(map));
+        });
 
         let mut app = WallhavenApp {
             settings,
@@ -119,7 +189,11 @@ impl WallhavenApp {
             settings_buf_download_path: String::new(),
             settings_buf_columns: DEFAULT_COLUMNS as i64,
             about_open: false,
-            system_accent: crate::theme::system_accent(),
+            about_center_pending: false,
+            about_position: None,
+            about_icon: None,
+            system_accent: DEFAULT_ACCENT,
+            accent_refresh_pending: false,
             main_was_focused: true,
             last_dark_theme: None,
             screenshot_path,
@@ -127,8 +201,28 @@ impl WallhavenApp {
             frames: 0,
             pending_initial_search: true,
         };
-        app.scan_downloaded();
+        if crate::theme::system_theme_requested() {
+            app.refresh_system_accent();
+        }
         app
+    }
+
+    /// Only `WALLHAVEN_SYSTEM_THEME=1` reads the desktop accent (original Qt
+    /// default is Breeze blue). The lookup runs off the UI thread.
+    fn refresh_system_accent(&mut self) {
+        if self.accent_refresh_pending {
+            return;
+        }
+        self.accent_refresh_pending = true;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let accent = crate::theme::system_accent();
+            let _ = tx.send(Event::AccentLoaded(accent));
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
     }
 
     fn persist(&self) {
@@ -157,45 +251,18 @@ impl WallhavenApp {
     }
 
     // scan_downloaded(): non-recursive *.jpg/*.jpeg/*.png, sorted by id.
+    // Runs on a background thread; `DownloadedScanned` applies the result.
     fn scan_downloaded(&mut self) {
-        self.downloaded_files.clear();
-        let raw = settings::normalize_path(&self.settings.download_path);
-        let download_path = if raw.is_empty() { cache::default_download_dir() } else { PathBuf::from(raw) };
-        if download_path.is_dir() {
-            let read_dir = match std::fs::read_dir(&download_path) {
-                Ok(r) => r,
-                Err(_) => return,
-            };
-            let mut entries: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
-            // backend.scan_downloaded globs extension groups in order *.jpg, *.jpeg,
-            // *.png; a later group overwrites the same wallpaper id, so mirror that
-            // precedence (png > jpeg > jpg) before the id insert.
-            entries.sort_by_key(|p| {
-                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-                let group = match ext.as_str() {
-                    "jpg" => 0u8,
-                    "jpeg" => 1,
-                    "png" => 2,
-                    _ => 3,
-                };
-                (group, p.clone())
-            });
-            for path in entries {
-                if !path.is_file() {
-                    continue;
-                }
-                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-                if !cache::is_image_ext(&ext) {
-                    continue;
-                }
-                let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                let w_id = cache::extract_wallpaper_id(fname);
-                if !w_id.is_empty() {
-                    self.downloaded_files.insert(w_id, path.to_string_lossy().to_string());
-                }
-            }
-        }
-        // refresh local_path on current items
+        let tx = self.tx.clone();
+        let path = self.settings.download_path.clone();
+        std::thread::spawn(move || {
+            let map = scan_downloaded_map(&path);
+            let _ = tx.send(Event::DownloadedScanned(map));
+        });
+    }
+
+    fn apply_scanned(&mut self, map: BTreeMap<String, String>) {
+        self.downloaded_files = map;
         for item in self.items.iter_mut() {
             item.local_path = self.downloaded_files.get(&item.wallpaper_id).cloned();
         }
@@ -324,6 +391,7 @@ impl WallhavenApp {
     // saveTo(url, wallpaper_id, destination="")
     fn save_to(&mut self, url: String, wallpaper_id: String, destination: String) {
         let download_path = self.download_dir();
+        let scan_path = self.settings.download_path.clone();
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
@@ -359,8 +427,11 @@ impl WallhavenApp {
             })();
 
             let ev = match result {
-                Ok(path) => Event::Saved { path, error: String::new() },
-                Err(e) => Event::Saved { path: String::new(), error: e },
+                Ok(path) => {
+                    let scanned = scan_downloaded_map(&scan_path);
+                    Event::Saved { path, error: String::new(), scanned: Some(scanned) }
+                }
+                Err(e) => Event::Saved { path: String::new(), error: e, scanned: None },
             };
             let _ = tx.send(ev);
             if let Some(c) = ctx { c.request_repaint(); }
@@ -441,11 +512,13 @@ impl WallhavenApp {
         self.persist();
     }
 
-    fn request_image(&mut self, key: String, source: String, ctx: &egui::Context) {
-        if self.textures.contains_key(&key) || self.pending_images.contains(&key) || self.failed_images.contains(&key) {
+    fn request_image(&mut self, key: &str, source: &str, ctx: &egui::Context) {
+        if self.textures.contains_key(key) || self.pending_images.contains(key) || self.failed_images.contains(key) {
             return;
         }
-        self.pending_images.insert(key.clone());
+        self.pending_images.insert(key.to_string());
+        let key = key.to_string();
+        let source = source.to_string();
         let tx = self.tx.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
@@ -490,9 +563,13 @@ impl WallhavenApp {
                         }
                     }
                 }
-                Event::Saved { path, error } => {
+                Event::Saved { path, error, scanned } => {
                     if !path.is_empty() {
-                        self.scan_downloaded(); // original scan_downloaded after saved
+                        if let Some(map) = scanned {
+                            self.apply_scanned(map); // original scan_downloaded after saved
+                        } else {
+                            self.scan_downloaded();
+                        }
                         if let Some(fv) = self.full_view.as_mut() {
                             fv.local_path = path.clone();
                             fv.status = format!("Скачано: {path}");
@@ -506,6 +583,11 @@ impl WallhavenApp {
                     if let Some(fv) = self.full_view.as_mut() {
                         fv.status = msg;
                     }
+                }
+                Event::DownloadedScanned(map) => self.apply_scanned(map),
+                Event::AccentLoaded(accent) => {
+                    self.system_accent = accent;
+                    self.accent_refresh_pending = false;
                 }
             }
         }
@@ -547,8 +629,10 @@ impl eframe::App for WallhavenApp {
         let dark = ctx.theme() == egui::Theme::Dark;
         let focused = ctx.input(|i| i.focused);
         let accent_changed = self.last_dark_theme.is_some_and(|last| last != dark);
-        if accent_changed || (focused && !self.main_was_focused) {
-            self.system_accent = crate::theme::system_accent();
+        if (accent_changed || (focused && !self.main_was_focused))
+            && crate::theme::system_theme_requested()
+        {
+            self.refresh_system_accent();
         }
         self.main_was_focused = focused;
         self.last_dark_theme = Some(dark);
@@ -568,144 +652,156 @@ impl eframe::App for WallhavenApp {
         ctx.request_repaint();
 
         // ---- header rows ----
-        egui::Panel::top("header").frame(egui::Frame::NONE.fill(theme.window).inner_margin(egui::Margin::symmetric(16, 10))).show(ui, |ui| {
-            // Row 1: nav left, search right, menu
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0; // RowLayout spacing: 12
-                // refresh
-                if icon_button(ui, Icon::Refresh, "Обновить", false, theme).clicked() {
-                    let q = self.query.clone();
-                    self.search(q);
-                }
-                // downloaded-only toggle
-                if icon_button(ui, Icon::Download, "Только скачанные обои", self.downloaded_mode, theme).clicked() {
-                    self.toggle_downloaded();
-                }
+        egui::Panel::top("header")
+            .frame(egui::Frame::NONE.fill(theme.window))
+            .show(ui, |ui| {
+                ui.add_space(10.0);
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(16, 0))
+                    .show(ui, |ui| {
+                        // Row 1: nav left, search right, menu
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0; // RowLayout spacing: 12
+                            // refresh
+                            if icon_button(ui, Icon::Refresh, "Обновить", false, theme).clicked() {
+                                let q = self.query.clone();
+                                self.search(q);
+                            }
+                            // downloaded-only toggle
+                            if icon_button(ui, Icon::Download, "Только скачанные обои", self.downloaded_mode, theme).clicked() {
+                                self.toggle_downloaded();
+                            }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // menu button
-                    let menu = icon_button(ui, Icon::Menu, "Меню", false, theme);
-                    egui::Popup::menu(&menu).show(|ui| {
-                        ui.set_min_width(190.0);
-                        // original burger menu: icon + label for both rows
-                        if menu_item(ui, Icon::Settings, "Настройки", theme).clicked() {
-                            self.open_settings();
-                            ui.close();
-                        }
-                        if menu_item(ui, Icon::About, "О программе", theme).clicked() {
-                            self.about_open = true;
-                            ui.close();
-                        }
-                    });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                // menu button
+                                let menu = icon_button(ui, Icon::Menu, "Меню", false, theme);
+                                egui::Popup::menu(&menu).show(|ui| {
+                                    ui.set_min_width(190.0);
+                                    // original burger menu: icon + label for both rows
+                                    if menu_item(ui, Icon::Settings, "Настройки", theme).clicked() {
+                                        self.open_settings();
+                                        ui.close();
+                                    }
+                                    if menu_item(ui, Icon::About, "О программе", theme).clicked() {
+                                        self.about_open = true;
+                                        self.about_center_pending = true;
+                                        ui.close();
+                                    }
+                                });
 
-                    // search field + integrated buttons, pinned right.
-                    // Outer size matches toolbar buttons in height (34) and stays 250 wide:
-                    // stroke 1px each side, horizontal padding 6.
-                    let mut trigger_search = false;
-                    const SEARCH_STROKE: f32 = 1.0;
-                    const SEARCH_PAD_X: f32 = 6.0;
-                    let search_inner = Vec2::new(
-                        250.0 - SEARCH_PAD_X * 2.0 - SEARCH_STROKE * 2.0,
-                        TOOL_BUTTON_SIZE - SEARCH_STROKE * 2.0,
-                    );
-                    egui::Frame::NONE
-                        .fill(theme.base)
-                        .stroke(egui::Stroke::new(SEARCH_STROKE, theme.border_soft))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(6, 0))
-                        .show(ui, |ui| {
-                            ui.set_width(search_inner.x);
-                            ui.set_height(search_inner.y);
-                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                if inline_icon_button(ui, Icon::Search, "Найти", theme).clicked() {
-                                    trigger_search = true;
-                                }
-                                let clear_reserve = if self.query.is_empty() {
-                                    0.0
-                                } else {
-                                    22.0 + ui.spacing().item_spacing.x
-                                };
-                                let text_w = (ui.available_width() - clear_reserve).max(1.0);
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(&mut self.query)
-                                        .hint_text("Поиск обоев (например, cyberpunk)…")
-                                        .desired_width(text_w)
-                                        .frame(egui::Frame::NONE),
+                                // search field + integrated buttons, pinned right.
+                                // TextField preferredWidth 380, maximumWidth 460.
+                                let mut trigger_search = false;
+                                const SEARCH_WIDTH: f32 = 380.0;
+                                const SEARCH_STROKE: f32 = 1.0;
+                                const SEARCH_PAD_X: f32 = 6.0;
+                                let search_inner = Vec2::new(
+                                    SEARCH_WIDTH - SEARCH_PAD_X * 2.0 - SEARCH_STROKE * 2.0,
+                                    TOOL_BUTTON_SIZE - SEARCH_STROKE * 2.0,
                                 );
-                                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                    trigger_search = true;
-                                }
-                                if !self.query.is_empty() && inline_icon_button(ui, Icon::Clear, "Очистить", theme).clicked() {
-                                    self.query.clear();
+                                egui::Frame::NONE
+                                    .fill(theme.base)
+                                    .stroke(egui::Stroke::new(SEARCH_STROKE, theme.border_soft))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(egui::Margin::symmetric(6, 0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(search_inner.x);
+                                        ui.set_height(search_inner.y);
+                                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                            if inline_icon_button(ui, Icon::Search, "Найти", theme).clicked() {
+                                                trigger_search = true;
+                                            }
+                                            let clear_reserve = if self.query.is_empty() {
+                                                0.0
+                                            } else {
+                                                22.0 + ui.spacing().item_spacing.x
+                                            };
+                                            let text_w = (ui.available_width() - clear_reserve).max(1.0);
+                                            let resp = ui.add(
+                                                egui::TextEdit::singleline(&mut self.query)
+                                                    .hint_text("Поиск обоев (например, cyberpunk)…")
+                                                    .desired_width(text_w)
+                                                    .frame(egui::Frame::NONE),
+                                            );
+                                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                                trigger_search = true;
+                                            }
+                                            if !self.query.is_empty() && inline_icon_button(ui, Icon::Clear, "Очистить", theme).clicked() {
+                                                self.query.clear();
+                                            }
+                                        });
+                                    });
+                                if trigger_search {
+                                    let q = self.query.clone();
+                                    self.search(q);
                                 }
                             });
                         });
-                    if trigger_search {
-                        let q = self.query.clone();
-                        self.search(q);
-                    }
-                });
+
+                        ui.add_space(20.0); // two ToolBars: 10 + 10 bottom/top padding
+
+                        // Row 2: segmented groups left, combos right — all at the same level.
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 16.0; // RowLayout spacing: 16
+                            // categories
+                            segmented(ui, theme, |ui| {
+                                if chip(ui, "General", self.settings.cat_general, true, true, theme).clicked() {
+                                    self.settings.cat_general = !self.settings.cat_general;
+                                    self.persist();
+                                    let q = self.query.clone(); self.search(q);
+                                }
+                                if chip(ui, "Anime", self.settings.cat_anime, true, false, theme).clicked() {
+                                    self.settings.cat_anime = !self.settings.cat_anime;
+                                    self.persist();
+                                    let q = self.query.clone(); self.search(q);
+                                }
+                                if chip(ui, "People", self.settings.cat_people, false, false, theme).clicked() {
+                                    self.settings.cat_people = !self.settings.cat_people;
+                                    self.persist();
+                                    let q = self.query.clone(); self.search(q);
+                                }
+                            });
+                            // purity — SFW / Sketchy / NSFW at the same level as the other filters
+                            segmented(ui, theme, |ui| {
+                                if chip(ui, "SFW", self.settings.purity_sfw, true, true, theme).clicked() {
+                                    self.settings.purity_sfw = !self.settings.purity_sfw;
+                                    self.persist();
+                                    let q = self.query.clone(); self.search(q);
+                                }
+                                if chip(ui, "Sketchy", self.settings.purity_sketchy, true, false, theme).clicked() {
+                                    let v = !self.settings.purity_sketchy;
+                                    self.set_purity_sketchy(v);
+                                    // QML onToggled always runs doSearch, even when the guard rejects.
+                                    let q = self.query.clone(); self.search(q);
+                                }
+                                if chip(ui, "NSFW", self.settings.purity_nsfw, false, false, theme).clicked() {
+                                    let v = !self.settings.purity_nsfw;
+                                    self.set_purity_nsfw(v);
+                                    let q = self.query.clone(); self.search(q);
+                                }
+                            });
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                // ratio
+                                combo(ui, "ratio", 120.0, &RATIO_LABELS, self.settings.ratio_index, |idx| {
+                                    self.settings.ratio_index = idx; self.persist(); let q = self.query.clone(); self.search(q);
+                                });
+                                // resolution
+                                combo(ui, "res", 130.0, &RESOLUTION_LABELS, self.settings.resolution_index, |idx| {
+                                    self.settings.resolution_index = idx; self.persist(); let q = self.query.clone(); self.search(q);
+                                });
+                                // sort
+                                combo(ui, "sort", 130.0, &SORT_OPTIONS, self.settings.sort_index, |idx| {
+                                    self.settings.sort_index = idx; self.persist(); let q = self.query.clone(); self.search(q);
+                                });
+                            });
+                        });
+                    });
+                ui.add_space(10.0);
+                // cContent separator line under the second ToolBar.
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, CornerRadius::ZERO, theme.content);
             });
-
-            ui.add_space(20.0); // two ToolBars: 10 + 10 bottom/top padding, no separator
-
-            // Row 2: segmented groups left, combos right — all at the same level.
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.0; // RowLayout spacing: 16
-                // categories
-                segmented(ui, theme, |ui| {
-                    if chip(ui, "General", self.settings.cat_general, true, theme).clicked() {
-                        self.settings.cat_general = !self.settings.cat_general;
-                        self.persist();
-                        let q = self.query.clone(); self.search(q);
-                    }
-                    if chip(ui, "Anime", self.settings.cat_anime, true, theme).clicked() {
-                        self.settings.cat_anime = !self.settings.cat_anime;
-                        self.persist();
-                        let q = self.query.clone(); self.search(q);
-                    }
-                    if chip(ui, "People", self.settings.cat_people, false, theme).clicked() {
-                        self.settings.cat_people = !self.settings.cat_people;
-                        self.persist();
-                        let q = self.query.clone(); self.search(q);
-                    }
-                });
-                // purity — SFW / Sketchy / NSFW at the same level as the other filters
-                segmented(ui, theme, |ui| {
-                    if chip(ui, "SFW", self.settings.purity_sfw, true, theme).clicked() {
-                        self.settings.purity_sfw = !self.settings.purity_sfw;
-                        self.persist();
-                        let q = self.query.clone(); self.search(q);
-                    }
-                    if chip(ui, "Sketchy", self.settings.purity_sketchy, true, theme).clicked() {
-                        let v = !self.settings.purity_sketchy;
-                        self.set_purity_sketchy(v);
-                        // QML onToggled always runs doSearch, even when the guard rejects.
-                        let q = self.query.clone(); self.search(q);
-                    }
-                    if chip(ui, "NSFW", self.settings.purity_nsfw, false, theme).clicked() {
-                        let v = !self.settings.purity_nsfw;
-                        self.set_purity_nsfw(v);
-                        let q = self.query.clone(); self.search(q);
-                    }
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // ratio
-                    combo(ui, "ratio", 120.0, RATIO_OPTIONS.iter().map(|(l, _)| *l).collect(), self.settings.ratio_index, |idx| {
-                        self.settings.ratio_index = idx; self.persist(); let q = self.query.clone(); self.search(q);
-                    });
-                    // resolution
-                    combo(ui, "res", 130.0, RESOLUTION_OPTIONS.iter().map(|(l, _)| *l).collect(), self.settings.resolution_index, |idx| {
-                        self.settings.resolution_index = idx; self.persist(); let q = self.query.clone(); self.search(q);
-                    });
-                    // sort
-                    combo(ui, "sort", 130.0, SORT_OPTIONS.to_vec(), self.settings.sort_index, |idx| {
-                        self.settings.sort_index = idx; self.persist(); let q = self.query.clone(); self.search(q);
-                    });
-                });
-            });
-        });
 
         // ---- grid ----
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(theme.content)).show(ui, |ui| {
@@ -729,27 +825,25 @@ impl eframe::App for WallhavenApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::splat(0.0);
                             for i in idx..row_end {
-                                let (id, source, local, downloaded) = {
-                                    let it = &self.items[i];
-                                    (it.wallpaper_id.clone(), it.image_source(), it.local_path.clone().unwrap_or_default(), it.is_downloaded())
-                                };
-                                let key = source.clone();
-                                if !key.is_empty() {
-                                    self.request_image(key.clone(), key.clone(), &ctx);
+                                let source = self.items[i].image_source();
+                                if !source.is_empty() {
+                                    self.request_image(&source, &source, &ctx);
                                 }
-                                let tex = self.textures.get(&key).cloned();
+                                let tex = self.textures.get(&source).cloned();
                                 let state = if tex.is_some() {
                                     CardState::Ready
-                                } else if self.failed_images.contains(&key) {
+                                } else if self.failed_images.contains(&source) {
                                     CardState::Error
                                 } else {
                                     CardState::Loading
                                 };
+                                let downloaded = self.items[i].is_downloaded();
                                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(cell_w, cell_h), egui::Sense::click());
-                                draw_card(ui, rect, &id, tex.as_ref(), state, downloaded, resp.hovered(), theme);
+                                draw_card(ui, rect, &self.items[i].wallpaper_id, tex.as_ref(), state, downloaded, resp.hovered(), theme);
                                 if resp.clicked() {
+                                    let id = self.items[i].wallpaper_id.clone();
                                     let full = self.items[i].full_url.clone();
-                                    let local = local.clone();
+                                    let local = self.items[i].local_path.clone().unwrap_or_default();
                                     self.open_full(id, full, local);
                                 }
                             }
@@ -803,13 +897,14 @@ impl eframe::App for WallhavenApp {
 
         // ---- screenshot (Craft Anything requirement; not in original) ----
         self.frames += 1;
-        if self.screenshot_path.is_some() && !self.screenshot_requested && self.frames >= SCREENSHOT_FRAMES {
-            self.screenshot_requested = true;
-            let out = self.screenshot_path.clone().unwrap();
-            ctx.request_screenshot(move |image| {
-                images::save_screenshot_png(&image, &out);
-                std::process::exit(0);
-            });
+        if !self.screenshot_requested && self.frames >= SCREENSHOT_FRAMES {
+            if let Some(out) = self.screenshot_path.clone() {
+                self.screenshot_requested = true;
+                ctx.request_screenshot(move |image| {
+                    images::save_screenshot_png(&image, &out);
+                    std::process::exit(0);
+                });
+            }
         }
     }
 }
@@ -820,23 +915,13 @@ impl eframe::App for WallhavenApp {
 
 impl WallhavenApp {
     fn draw_full_view(&mut self, ctx: &egui::Context, theme: Theme) {
-        if self.full_view.is_none() {
+        let Some(fv) = self.full_view.take() else {
             return;
-        }
+        };
         const FULL_W: f32 = 1000.0;
         const FULL_H: f32 = 700.0;
-        let (id, full_url, local_path, tags, status, has_local) = {
-            let fv = self.full_view.as_ref().unwrap();
-            (
-                fv.wallpaper_id.clone(),
-                fv.full_url.clone(),
-                fv.local_path.clone(),
-                fv.tags.clone(),
-                fv.status.clone(),
-                !fv.local_path.is_empty(),
-            )
-        };
-        let title = format!("Wallhaven — ID: {id}"); // FullImageView title
+        let has_local = !fv.local_path.is_empty();
+        let title = format!("Wallhaven — ID: {}", fv.wallpaper_id); // FullImageView title
 
         // FullImageView.qml is a separate top-level resizable window (1000x700,
         // min 400x300). Center it once over the main window; keep its position
@@ -865,12 +950,14 @@ impl WallhavenApp {
             .with_title(title)
             .with_inner_size([FULL_W, FULL_H])
             .with_min_inner_size([400.0, 300.0])
-            .with_resizable(true);
+            .with_resizable(true)
+            .with_close_button(true);
         if let Some(pos) = initial_position {
             viewport = viewport.with_position(pos);
         }
 
         let mut do_close = false;
+        let mut closed_by_tag = false;
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("full_view"),
             viewport,
@@ -891,68 +978,75 @@ impl WallhavenApp {
                     .show_inside(ui, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(8.0, 12.0);
                         // image area (fullUrl, PreserveAspectFit, dark #111)
-                        let img_key = full_url.clone();
-                        self.request_image(img_key.clone(), full_url.clone(), ui.ctx());
+                        let img_key = fv.full_url.as_str();
+                        self.request_image(img_key, img_key, ui.ctx());
                         let avail = ui.available_size();
                         let img_h = (avail.y - 140.0).max(100.0);
                         let (rect, _) = ui.allocate_exact_size(Vec2::new(avail.x, img_h), egui::Sense::hover());
                         let painter = ui.painter_at(rect);
                         painter.rect_filled(rect, CornerRadius::same(12), FULL_VIEW_DARK);
-                        if let Some(tex) = self.textures.get(&img_key) {
+                        if let Some(tex) = self.textures.get(img_key) {
                             let tex_size = tex.size_vec2();
                             let scale = (rect.width() / tex_size.x).min(rect.height() / tex_size.y);
                             let size = tex_size * scale;
                             let center = rect.center();
                             let img_rect = egui::Rect::from_center_size(center, size);
                             painter.image(tex.id(), img_rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-                        } else if self.failed_images.contains(&img_key) {
+                        } else if self.failed_images.contains(img_key) {
                             painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Не удалось загрузить изображение", egui::FontId::proportional(14.0), theme.text);
                         } else {
-                            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(18.0), theme.text);
+                            // loader: 48px translucent disc #55000000 + BusyIndicator
+                            painter.circle_filled(rect.center(), 24.0, Color32::from_black_alpha(0x55));
+                            let t = ui.input(|i| i.time);
+                            paint_spinner(&painter, rect.center(), 11.0, t, theme.accent);
                         }
 
-                        // status
-                        if !status.is_empty() {
-                            ui.label(egui::RichText::new(status.as_str()).color(theme.text));
+                        // status (opacity 0.8, ElideMiddle)
+                        if !fv.status.is_empty() {
+                            full_status_label(ui, &fv.status, theme);
                         } else if has_local {
-                            ui.label(egui::RichText::new(format!("Скачано: {local_path}")).color(theme.text));
+                            full_status_label(ui, &format!("Скачано: {}", fv.local_path), theme);
                         }
 
                         // tags (clickable -> search by tag)
                         let mut clicked_tag: Option<String> = None;
-                        if !tags.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                for t in &tags {
-                                    if ui.add(egui::Button::new(egui::RichText::new(t).color(theme.accent)).corner_radius(CornerRadius::same(15))).clicked() {
-                                        clicked_tag = Some(t.clone());
+                        if !fv.tags.is_empty() {
+                            ui.scope(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    for t in &fv.tags {
+                                        if tag_pill(ui, t, theme).clicked() {
+                                            clicked_tag = Some(t.clone());
+                                        }
                                     }
-                                }
+                                });
                             });
                         }
                         if let Some(t) = clicked_tag {
+                            closed_by_tag = true;
                             self.search_by_tag(t);
                         }
 
                         // actions
                         ui.horizontal(|ui| {
                             // FullImageView: enabled: img.status === Image.Ready (full image loaded).
-                            let save_enabled = self.textures.contains_key(&img_key);
+                            let save_enabled = self.textures.contains_key(img_key);
                             if accent_button(ui, "Сохранить", save_enabled, theme).clicked() {
-                                self.save_to(full_url.clone(), id.clone(), String::new());
+                                self.save_to(fv.full_url.clone(), fv.wallpaper_id.clone(), String::new());
                             }
                             if accent_button(ui, "Установить обои", has_local, theme).clicked() {
-                                self.set_wallpaper(local_path.clone());
+                                self.set_wallpaper(fv.local_path.clone());
                             }
                             if ui.button("Открыть на сайте").clicked() {
-                                wallpaper::open_in_browser(&id);
+                                wallpaper::open_in_browser(&fv.wallpaper_id);
                             }
                         });
                     });
             },
         );
 
-        if do_close {
-            self.full_view = None;
+        if !do_close && !closed_by_tag {
+            self.full_view = Some(fv);
         }
     }
 
@@ -1106,31 +1200,138 @@ impl WallhavenApp {
         if !self.about_open {
             return;
         }
-        let mut open = self.about_open;
-        egui::Window::new("О программе")
-            .open(&mut open)
-            .default_size(Vec2::new(420.0, 280.0)) // 420x280
-            .collapsible(false)
-            .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    // neutral placeholder instead of original logo
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(96.0), egui::Sense::hover());
-                    let p = ui.painter_at(rect);
-                    p.rect_filled(rect, CornerRadius::same(12), theme.accent);
-                    p.text(rect.center(), egui::Align2::CENTER_CENTER, "W", egui::FontId::proportional(48.0), theme.highlighted_text);
-                    ui.label(egui::RichText::new("Wallhaven Viewer").size(20.0).strong().color(theme.text));
-                });
-                ui.label(egui::RichText::new("Просмотр и скачивание обоев с wallhaven.cc").color(theme.placeholder));
-                ui.label(egui::RichText::new("Версия 5.0.0").color(theme.text)); // Версия 5.0.0
-                ui.label(egui::RichText::new("© 2026 Wallhaven Viewer").color(theme.placeholder));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Закрыть").clicked() {
-                        self.about_open = false;
+        const ABOUT_W: f32 = 420.0;
+        const ABOUT_H: f32 = 280.0;
+        if self.about_icon.is_none() {
+            if let Some(image) = images::decode_image(include_bytes!("../assets/app-icon.png")) {
+                self.about_icon = Some(ctx.load_texture(
+                    "wallhaven_about_logo",
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+
+        let place_pending = self.about_center_pending;
+        self.about_center_pending = false;
+        let initial_position = if place_pending {
+            self.about_position.or_else(|| {
+                ctx.input(|i| {
+                    i.viewport()
+                        .inner_rect
+                        .or(i.viewport().outer_rect)
+                        .map(|r| {
+                            egui::pos2(
+                                r.center().x - ABOUT_W / 2.0,
+                                r.center().y - ABOUT_H / 2.0,
+                            )
+                        })
+                })
+            })
+        } else {
+            self.about_position
+        };
+
+        // AboutDialog.qml: separate non-modal 420x280 window, margins 24,
+        // spacing 16, cContent background, 96px app logo. Closing is via the
+        // native titlebar button (no duplicate bottom button).
+        let mut viewport = egui::ViewportBuilder::default()
+            .with_title("О программе")
+            .with_inner_size([ABOUT_W, ABOUT_H])
+            .with_close_button(true)
+            .with_minimize_button(false)
+            .with_maximize_button(false);
+        if let Some(pos) = initial_position {
+            viewport = viewport.with_position(pos);
+        }
+
+        let mut do_close = false;
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("about"),
+            viewport,
+            |ui, _class| {
+                let saved_rect = ui.ctx().input(|i| {
+                    let vp = i.viewport();
+                    if vp.close_requested() {
+                        do_close = true;
                     }
+                    vp.inner_rect.or(vp.outer_rect)
                 });
-            });
-        if !open {
+                if let Some(rect) = saved_rect {
+                    self.about_position = Some(rect.min);
+                }
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(theme.content).inner_margin(egui::Margin::same(24)))
+                    .show_inside(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 16.0);
+                        ui.vertical_centered(|ui| {
+                            if let Some(tex) = self.about_icon.as_ref() {
+                                ui.add(egui::Image::new((tex.id(), Vec2::splat(96.0))));
+                            }
+                            ui.label(
+                                egui::RichText::new("Wallhaven Viewer")
+                                    .size(20.0)
+                                    .strong()
+                                    .color(theme.text),
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new("Просмотр и скачивание обоев с wallhaven.cc")
+                                .color(theme.placeholder),
+                        );
+                        // Original ColumnLayout has a fillHeight spacer before the version block.
+                        let reserve = 52.0;
+                        ui.add_space((ui.available_height() - reserve).max(0.0));
+                        ui.label(egui::RichText::new("Версия 5.0.0").color(theme.text));
+                        ui.label(egui::RichText::new("© 2026 Wallhaven Viewer").color(theme.placeholder));
+                    });
+            },
+        );
+        if do_close {
             self.about_open = false;
         }
     }
+}
+
+/// FullImageView status Label: opacity 0.8 and middle elision when it does not fit.
+fn full_status_label(ui: &mut egui::Ui, text: &str, theme: Theme) {
+    let color = theme.text.gamma_multiply(0.8);
+    let avail = ui.available_width().max(1.0);
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
+    let full_w = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font_id.clone(), color)
+        .size()
+        .x;
+    if full_w <= avail {
+        ui.add(egui::Label::new(egui::RichText::new(text).color(color)));
+        return;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    let mut best = String::from("…");
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let left = mid.div_ceil(2);
+        let right = mid - left;
+        let mut cand = String::new();
+        cand.extend(chars.iter().take(left).copied());
+        cand.push('…');
+        cand.extend(chars.iter().skip(chars.len() - right).copied());
+        let w = ui
+            .painter()
+            .layout_no_wrap(cand.clone(), font_id.clone(), color)
+            .size()
+            .x;
+        if w <= avail {
+            best = cand;
+            lo = mid;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    ui.add(egui::Label::new(egui::RichText::new(best).color(color)).truncate());
 }

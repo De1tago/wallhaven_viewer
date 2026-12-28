@@ -937,7 +937,7 @@ fn on_scroll_changed(st: AppRef, r: UiRefs, adj: &gtk4::Adjustment) {
 }
 
 fn create_placeholders_and_load(st: AppRef, r: UiRefs, items: Vec<CardSpec>) {
-    let (_, target_height) = current_thumbnail_size(&st, &r);
+    let (target_width, target_height) = current_thumbnail_size(&st, &r);
     for spec in items {
         let btn = Button::new();
         btn.set_size_request(-1, target_height);
@@ -993,22 +993,61 @@ fn create_placeholders_and_load(st: AppRef, r: UiRefs, items: Vec<CardSpec>) {
         let thumb_url = spec.thumb_url.clone();
         let tx = st.borrow().tx.clone();
         std::thread::spawn(move || {
-            let bytes = load_thumbnail_bytes(local_path.as_deref(), thumb_url.as_deref());
+            let bytes = load_thumbnail_bytes(
+                local_path.as_deref(),
+                thumb_url.as_deref(),
+                (target_width, target_height),
+            );
             let _ = tx.send(Msg::ThumbLoaded { key, bytes });
         });
     }
 }
 
 /// Original `ImageLoader.load_thumbnail` priority: local file, disk cache, network.
-fn load_thumbnail_bytes(local_path: Option<&str>, thumb_url: Option<&str>) -> Option<Vec<u8>> {
+fn encode_thumbnail_png(img: image::DynamicImage) -> Option<Vec<u8>> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
+/// Mirrors `ImageLoader.load_thumbnail`: local files are scaled to fit inside
+/// the target box preserving aspect ratio, while cache/network thumbnails use
+/// the exact target dimensions (GdkPixbuf `scale_simple(target_width,
+/// target_height, BILINEAR)`).
+fn scale_thumbnail(bytes: &[u8], target: (i32, i32), preserve_aspect: bool) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let tw = target.0.max(1) as u32;
+    let th = target.1.max(1) as u32;
+    let (new_w, new_h) = if preserve_aspect {
+        let scale = (tw as f64 / w as f64).min(th as f64 / h as f64);
+        (
+            ((w as f64 * scale) as u32).max(1),
+            ((h as f64 * scale) as u32).max(1),
+        )
+    } else {
+        (tw, th)
+    };
+    let resized = img.resize_exact(new_w, new_h, image::imageops::FilterType::Triangle);
+    encode_thumbnail_png(resized)
+}
+
+fn load_thumbnail_bytes(
+    local_path: Option<&str>,
+    thumb_url: Option<&str>,
+    target: (i32, i32),
+) -> Option<Vec<u8>> {
     if let Some(lp) = local_path.filter(|s| !s.is_empty()) {
         let p = Path::new(lp);
         if p.is_file() {
             if let Ok(meta) = std::fs::metadata(p) {
                 if meta.len() >= 100 {
                     if let Ok(bytes) = std::fs::read(p) {
-                        if image::load_from_memory(&bytes).is_ok() {
-                            return Some(bytes);
+                        if let Some(scaled) = scale_thumbnail(&bytes, target, true) {
+                            return Some(scaled);
                         }
                     }
                 }
@@ -1021,19 +1060,23 @@ fn load_thumbnail_bytes(local_path: Option<&str>, thumb_url: Option<&str>) -> Op
     if let Some(cp) = &cache_path {
         if cp.is_file() {
             if let Ok(bytes) = std::fs::read(cp) {
-                if bytes.len() >= 100 && image::load_from_memory(&bytes).is_ok() {
-                    return Some(bytes);
+                if bytes.len() >= 100 {
+                    if let Some(scaled) = scale_thumbnail(&bytes, target, false) {
+                        return Some(scaled);
+                    }
                 }
             }
         }
     }
     if let Some(url) = thumb_url.filter(|u| !u.is_empty()) {
         if let Some(bytes) = api::http_get(url, &[], 15) {
-            if bytes.len() >= 100 && image::load_from_memory(&bytes).is_ok() {
+            if bytes.len() >= 100 {
                 if let Some(cp) = &cache_path {
                     let _ = std::fs::write(cp, &bytes);
                 }
-                return Some(bytes);
+                if let Some(scaled) = scale_thumbnail(&bytes, target, false) {
+                    return Some(scaled);
+                }
             }
         }
     }

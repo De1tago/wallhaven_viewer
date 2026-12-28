@@ -47,6 +47,27 @@ pub const RATIO_OPTIONS: [(&str, &str); 7] = [
     ("32:9", "32x9"),
 ];
 
+/// Labels only, for egui comboboxes without allocating per frame.
+pub const RESOLUTION_LABELS: [&str; 8] = [
+    "Любое",
+    "1024x768 (XGA)",
+    "1280x720 (HD)",
+    "1920x1080 (FHD)",
+    "2560x1440 (QHD)",
+    "3840x2160 (4K)",
+    "5120x2880 (5K)",
+    "7680x4320 (8K)",
+];
+pub const RATIO_LABELS: [&str; 7] = [
+    "Любое",
+    "16:9",
+    "16:10",
+    "4:3",
+    "5:4",
+    "21:9",
+    "32:9",
+];
+
 #[derive(Clone)]
 pub struct SearchQuery {
     pub query: String,

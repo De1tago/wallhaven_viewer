@@ -22,13 +22,17 @@ if ! command -v flatpak >/dev/null 2>&1; then
   exit 1
 fi
 
-flatpak --user remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
-flatpak --user install -y flathub \
-  org.gnome.Platform//50 \
-  org.gnome.Sdk//50 \
-  org.freedesktop.Sdk.Extension.rust-stable//25.08
+#flatpak --user remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+if ! flatpak info org.gnome.Platform//50 >/dev/null 2>&1 \
+  || ! flatpak info org.gnome.Sdk//50 >/dev/null 2>&1 \
+  || ! flatpak info org.freedesktop.Sdk.Extension.rust-stable//25.08 >/dev/null 2>&1; then
+  flatpak --user install -y flathub \
+    org.gnome.Platform//50 \
+    org.gnome.Sdk//50 \
+    org.freedesktop.Sdk.Extension.rust-stable//25.08
+fi
 
-flatpak-builder --force-clean --user --install build-dir ./flatpak/cc.wallhaven.Viewer.yml
+flatpak-builder --force-clean --disable-rofiles-fuse --user --install build-dir ./flatpak/cc.wallhaven.Viewer.yml
 flatpak build-bundle "$HOME/.local/share/flatpak/repo" "$DIST/wallhaven-viewer.flatpak" cc.wallhaven.Viewer
 
 echo "Built: dist/flatpak/wallhaven-viewer.flatpak"

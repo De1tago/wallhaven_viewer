@@ -49,6 +49,12 @@ pub const ACCENT_DOWNLOADED: Color32 = Color32::from_rgb(0x2e, 0xcc, 0x71); // d
 pub const FULL_VIEW_DARK: Color32 = Color32::from_rgb(0x11, 0x11, 0x11); // FullImageView #111
 pub const DEFAULT_ACCENT: Color32 = Color32::from_rgb(0x3d, 0xae, 0xe9); // Breeze blue fallback
 
+/// Original `ui_qt/app.py` only takes colours from the system palette when
+/// `WALLHAVEN_SYSTEM_THEME=1`; otherwise the Qt frontend uses the Breeze palette.
+pub fn system_theme_requested() -> bool {
+    std::env::var("WALLHAVEN_SYSTEM_THEME").ok().as_deref() == Some("1")
+}
+
 pub fn theme_for(ctx: &eframe::egui::Context, accent: Color32) -> Theme {
     let dark = match ctx.theme() {
         eframe::egui::Theme::Dark => true,
@@ -242,20 +248,26 @@ pub fn apply_theme(ctx: &eframe::egui::Context, t: &Theme) {
     v.selection.stroke.color = t.highlighted_text;
     v.widgets.noninteractive.bg_fill = t.window;
     v.widgets.noninteractive.fg_stroke.color = t.text;
+    v.widgets.noninteractive.bg_stroke.color = t.border_soft;
+    v.widgets.noninteractive.corner_radius = eframe::egui::CornerRadius::same(4);
     v.widgets.inactive.bg_fill = t.base;
     v.widgets.inactive.weak_bg_fill = t.base;
     v.widgets.inactive.fg_stroke.color = t.text;
     v.widgets.inactive.bg_stroke.color = t.border_soft;
+    v.widgets.inactive.corner_radius = eframe::egui::CornerRadius::same(4);
     v.widgets.hovered.bg_fill = hover_fill(t.base, t.is_dark);
     v.widgets.hovered.weak_bg_fill = hover_fill(t.base, t.is_dark);
     v.widgets.hovered.fg_stroke.color = t.text;
     v.widgets.hovered.bg_stroke.color = t.accent;
+    v.widgets.hovered.corner_radius = eframe::egui::CornerRadius::same(4);
     v.widgets.active.bg_fill = t.base;
     v.widgets.active.weak_bg_fill = t.base;
     v.widgets.active.fg_stroke.color = t.text;
     v.widgets.active.bg_stroke.color = t.accent;
+    v.widgets.active.corner_radius = eframe::egui::CornerRadius::same(4);
     v.widgets.open.bg_fill = t.base;
     v.widgets.open.fg_stroke.color = t.text;
+    v.widgets.open.corner_radius = eframe::egui::CornerRadius::same(4);
     v.window_stroke.color = t.border_soft;
     v.window_corner_radius = eframe::egui::CornerRadius::same(4);
     v.menu_corner_radius = eframe::egui::CornerRadius::same(4);

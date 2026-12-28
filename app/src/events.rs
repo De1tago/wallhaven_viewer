@@ -18,6 +18,12 @@ pub enum Event {
     ImageLoaded { key: String, image: ColorImage },
     ImageFailed { key: String },
     TagsLoaded { wallpaper_id: String, names: Vec<String> },
-    Saved { path: String, error: String },
+    Saved {
+        path: String,
+        error: String,
+        scanned: Option<std::collections::BTreeMap<String, String>>,
+    },
     WallpaperSet(String),
+    DownloadedScanned(std::collections::BTreeMap<String, String>),
+    AccentLoaded(eframe::egui::Color32),
 }

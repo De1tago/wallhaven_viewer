@@ -45,10 +45,15 @@ impl Icon {
 /// Render an icon to a cached texture (transparent background, white shape tinted by caller).
 pub fn icon_texture(ctx: &egui::Context, icon: Icon, size: f32) -> egui::TextureHandle {
     let px = size.ceil().max(1.0) as u32;
+    let id = egui::Id::new(("wallhaven_icon", icon.id(), px));
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return tex;
+    }
     let key = format!("wallhaven_icon_{}_{px}", icon.id());
-
     let image = render_svg(icon.svg(), px);
-    ctx.load_texture_cached(key.clone(), egui::Id::new(key), image, egui::TextureOptions::LINEAR)
+    let tex = ctx.load_texture(key, image, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    tex
 }
 
 /// Paint a centered icon inside `rect`, tinted `tint`.
@@ -74,8 +79,12 @@ pub fn render_svg_rgba(svg: &str, px: u32, color: Option<[u8; 3]>) -> Vec<u8> {
     } else {
         svg
     };
-    let mut pixmap = tiny_skia::Pixmap::new(px, px).expect("icon pixmap");
-    let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).expect("icon svg");
+    let Some(mut pixmap) = tiny_skia::Pixmap::new(px, px) else {
+        return vec![0; (px as usize * px as usize * 4).max(1)];
+    };
+    let Ok(tree) = usvg::Tree::from_str(svg, &usvg::Options::default()) else {
+        return pixmap.data().to_vec();
+    };
 
     let tree_size = tree.size();
     let tw = tree_size.width().max(1.0);

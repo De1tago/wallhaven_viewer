@@ -5,7 +5,7 @@ use eframe::egui::{Color32, CornerRadius, Stroke, Vec2};
 
 use crate::icons::{paint_icon, Icon};
 use crate::layout::{CARD_MARGIN, CARD_RADIUS};
-use crate::theme::{darken, hover_fill, Theme, ACCENT_DOWNLOADED};
+use crate::theme::{darken, hover_fill, lighten, Theme, ACCENT_DOWNLOADED};
 
 /// Toolbar icon button size (original ToolButton implicitWidth=40 height=34).
 pub const TOOL_BUTTON_SIZE: f32 = 34.0;
@@ -85,7 +85,14 @@ pub fn segmented(ui: &mut egui::Ui, theme: Theme, add: impl FnOnce(&mut egui::Ui
         });
 }
 
-pub fn chip(ui: &mut egui::Ui, label: &str, checked: bool, show_right_divider: bool, theme: Theme) -> egui::Response {
+pub fn chip(
+    ui: &mut egui::Ui,
+    label: &str,
+    checked: bool,
+    show_right_divider: bool,
+    left_rounded: bool,
+    theme: Theme,
+) -> egui::Response {
     // Fixed-height chip, vertically centered in its row: SFW/Sketchy/NSFW sit on the
     // same level as General/Anime/People — never dropped below the row.
     let width = label.chars().count() as f32 * 8.0 + 28.0;
@@ -100,8 +107,17 @@ pub fn chip(ui: &mut egui::Ui, label: &str, checked: bool, show_right_divider: b
     };
     let text_color = if checked { theme.highlighted_text } else { theme.text };
 
+    // Chip.qml: only the outer segments of a segmented group are rounded.
+    let r = 4u8;
+    let right_rounded = !show_right_divider;
+    let radius = CornerRadius {
+        nw: if left_rounded { r } else { 0 },
+        sw: if left_rounded { r } else { 0 },
+        ne: if right_rounded { r } else { 0 },
+        se: if right_rounded { r } else { 0 },
+    };
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, CornerRadius::same(0), fill);
+    p.rect_filled(rect, radius, fill);
     // Chip.qml: thin vertical divider between segments (right edge, except last).
     if show_right_divider {
         p.vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, theme.border_soft));
@@ -110,7 +126,14 @@ pub fn chip(ui: &mut egui::Ui, label: &str, checked: bool, show_right_divider: b
     resp
 }
 
-pub fn combo(ui: &mut egui::Ui, id: &str, width: f32, options: Vec<&str>, selected: usize, mut on_change: impl FnMut(usize)) {
+pub fn combo(
+    ui: &mut egui::Ui,
+    id: &str,
+    width: f32,
+    options: &[&str],
+    selected: usize,
+    mut on_change: impl FnMut(usize),
+) {
     let current = options.get(selected).copied().unwrap_or("");
     egui::ComboBox::from_id_salt(id)
         .width(width)
@@ -122,6 +145,31 @@ pub fn combo(ui: &mut egui::Ui, id: &str, width: f32, options: Vec<&str>, select
                 }
             }
         });
+}
+
+/// FullImageView tag button: 30px pill, radius 15, accent text, soft border,
+/// accent-tinted fill on hover.
+pub fn tag_pill(ui: &mut egui::Ui, label: &str, theme: Theme) -> egui::Response {
+    let font = egui::FontId::proportional(13.0);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), theme.accent);
+    let width = galley.size().x + 24.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), egui::Sense::click());
+    let fill = if resp.hovered() {
+        lighten(theme.accent, 1.4)
+    } else {
+        lighten(theme.window, 1.06)
+    };
+    let p = ui.painter_at(rect);
+    p.rect(
+        rect,
+        CornerRadius::same(15),
+        fill,
+        Stroke::new(1.0, theme.border_soft),
+        egui::StrokeKind::Inside,
+    );
+    let pos = rect.center() - galley.size() / 2.0;
+    p.galley(pos, galley, theme.accent);
+    resp
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -201,7 +249,7 @@ pub fn draw_card(
 
 /// Static stand-in for Qt's BusyIndicator: dots around a circle with a moving
 /// bright head (the UI repaints every frame, so it animates).
-fn paint_spinner(p: &egui::Painter, center: egui::Pos2, radius: f32, time: f64, color: Color32) {
+pub fn paint_spinner(p: &egui::Painter, center: egui::Pos2, radius: f32, time: f64, color: Color32) {
     const DOTS: usize = 8;
     let phase = (time * 1.6).rem_euclid(1.0);
     for k in 0..DOTS {

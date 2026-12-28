@@ -80,11 +80,10 @@ impl WallpaperItem {
         }
     }
 
+    /// WallpaperCard.qml shows the downloaded badge whenever `localPath` is
+    /// non-empty; the scan already verified the file exists.
     pub fn is_downloaded(&self) -> bool {
-        match &self.local_path {
-            Some(p) => !p.is_empty() && std::path::Path::new(p).exists(),
-            None => false,
-        }
+        matches!(&self.local_path, Some(p) if !p.is_empty())
     }
 }
 
@@ -154,9 +153,10 @@ pub fn json_str(v: Option<&serde_json::Value>) -> String {
 /// `Path(local_path).as_uri()` — `file://` URI for an absolute local path
 /// (forward slashes; original `ui_qt/backend.py _load_downloaded_items`).
 pub fn local_uri(path: &str) -> String {
-    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path));
-    let mut s = abs.to_string_lossy().replace('\\', "/");
-    // strip Windows verbatim prefix `\\?\`
+    // Paths from the background download scan are already absolute; avoid a
+    // filesystem canonicalize on every frame just to render a card.
+    let mut s = path.replace('\\', "/");
+    // strip Windows verbatim prefix `//?/`
     if let Some(stripped) = s.strip_prefix("//?/") {
         s = stripped.to_string();
     }

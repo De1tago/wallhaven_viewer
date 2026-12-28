@@ -5,4 +5,6 @@
 Thumbs.db
 AGENTS.md
 /dist
-/.build-target
+.build-target
+.flatpak-builder
+.claude
